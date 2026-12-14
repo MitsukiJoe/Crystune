@@ -83,7 +83,10 @@ dist/
 
 ## GitHub Actions
 
-`Build and test` 工作流在推送和拉取请求时运行。工作流进入默认分支后，也可以在 Actions 页面选择 **Build and test → Run workflow** 手动运行。Linux 检查已跟踪文件、第三方声明、解码矩阵和增量构建，Windows x64 与 macOS arm64 分别构建、测试并打包。工作流只读仓库内容，上传测试产物，不会创建 Git 标签或 GitHub Release。
+仓库包含两个工作流：
+
+- **`Build and test`**（`.github/workflows/build.yml`）：在推送和拉取请求时运行，也可在 Actions 页面通过 **Build and test → Run workflow** 手动触发。Linux 检查已跟踪文件、第三方声明、解码矩阵和增量构建，Windows x64 与 macOS arm64 分别构建、测试并打包。该工作流只读仓库内容，上传测试产物，不会创建 Git 标签或 GitHub Release。
+- **`Release`**（`.github/workflows/release.yml`）：在推送 `v*.*.*` 标签时自动触发，也可在 Actions 页面选择 **Release → Run workflow** 指定已有标签手动触发（含 `-` 后缀的标签会自动标为 Pre-release）。工作流按标签版本执行格式化、Clippy、第三方声明与离线文档检查，构建并打包 Windows x64 产物，再通过 `scripts/render-release-body.py` 生成精简版发布说明并创建或更新对应的 GitHub Release（macOS 产物将在真机验证完成后一并接入）。
 
 下载 Windows 构建产物后，先解开 Actions 的外层压缩包，再校验内层 ZIP。macOS 作业仅上传 ZIP 和校验文件，以保留程序执行权限。在包含这两个文件的目录运行 `shasum -a 256 -c Crystune-0.1.0-macos-arm64.zip.sha256`，再解压内层 ZIP 获取应用。
 

@@ -24,7 +24,7 @@
 
 ## Why Crystune
 
-Growing up, I loved a tiny local music player called **AirPlay3**. Two things made it unforgettable: it was genuinely portable—small enough to live quietly in any folder—and it launched almost instantaneously. Much like **mpv**, you could double-click any track, hear it play right away, and close it when you were done without a second thought.
+Growing up, I loved a tiny local music player called [**AirPlay3**](https://www.iplaysoft.com/airplay.html). Two things made it unforgettable: it was genuinely portable—small enough to live quietly in any folder—and it launched almost instantaneously. Much like [**mpv**](https://github.com/mpv-player/mpv), you could double-click any track, hear it play right away, and close it when you were done without a second thought.
 
 On modern high-DPI displays, though, that old favorite becomes far too tiny to use comfortably at 4K 200% scaling. Looking around, most players today still feel heavier than I wanted: setting aside browser-based streaming apps, even great native players tend to be built around full music libraries and take a noticeable moment to open, losing that effortless open-and-close feel. So I decided to build one for myself—crisp on high-DPI screens, light on disk, and fast enough to feel natural every single time.
 
