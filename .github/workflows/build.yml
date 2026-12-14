@@ -1,0 +1,94 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  decoder-matrix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check workflow expressions and runner labels
+        uses: docker://rhysd/actionlint:1.7.12
+      - name: Reject tracked files covered by repository ignore rules
+        run: |
+          tracked=$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)
+          if [[ -n "$tracked" ]]; then
+            echo "::error::The index includes ignored files. Run git ls-files -ci --exclude-per-directory=.gitignore locally."
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify third-party notices and source packaging
+        run: |
+          python3 -B scripts/third_party.py
+          python3 -B scripts/test_third_party.py -v
+      - name: Install reference encoder
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Test decoder, format matrix, tags, and artwork
+        run: |
+          cargo test --workspace --locked
+          cargo test -p crystune-core ffmpeg_ --locked -- --ignored --nocapture
+      - name: Verify incremental rebuild after a Musepack header change
+        run: python3 scripts/check-musepack-rebuild.py
+
+  windows:
+    runs-on: windows-2022
+    env:
+      CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}\cmake\msvc-static-runtime.cmake
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint decoder core
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}\crystune-cargo
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build, test, and package Windows artifacts
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Verify the Windows source supplement before upload
+        shell: pwsh
+        run: |
+          $sources = Get-Item -Path 'dist/Crystune-*-windows-x64/docs/third-party-sources.zip' -ErrorAction Stop
+          if (@($sources).Count -ne 1) { throw "Expected exactly one source supplement" }
+          python -m zipfile -t $sources.FullName
+      - name: Check offline documentation in the Windows ZIP
+        shell: pwsh
+        run: python -B scripts/check-package-docs.py (Get-Item -Path 'dist/Crystune-*-windows-x64.zip').FullName
+      - uses: actions/upload-artifact@v7
+        with:
+          name: crystune-windows-x64
+          if-no-files-found: error
+          path: |
+            dist/Crystune-*-windows-x64/
+            dist/Crystune-*-windows-x64.zip
+            dist/Crystune-*-windows-x64.zip.sha256
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build, test, and verify the macOS archive
+        run: bash scripts/package-macos.sh
+      - name: Verify the macOS source supplement before upload
+        run: unzip -tq dist/Crystune-*-macos-arm64/docs/third-party-sources.zip
+      - name: Check offline documentation in the macOS ZIP
+        run: python3 -B scripts/check-package-docs.py dist/Crystune-*-macos-arm64.zip
+      # Preserve file modes by uploading the verified ZIP and checksum.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: crystune-macos-arm64
+          if-no-files-found: error
+          path: |
+            dist/Crystune-*-macos-arm64.zip
+            dist/Crystune-*-macos-arm64.zip.sha256

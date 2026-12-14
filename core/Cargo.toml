@@ -1,0 +1,25 @@
+[package]
+name = "crystune-core"
+version = "0.1.0"
+edition = "2021"
+# Source package includes the BSD decoder and its LGPL-licensed minimax.h.
+license = "MIT AND BSD-3-Clause AND LGPL-2.1-or-later"
+description = "Small cross-platform audio decoding core for Crystune"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ape-decoder = "0.3.2"
+encoding_rs = "0.8"
+symphonia = { version = "0.6", default-features = false, features = [
+    "aac", "adpcm", "aiff", "alac", "caf", "flac", "isomp4", "mkv",
+    "mp1", "mp2", "mp3", "ogg", "pcm", "vorbis", "wav", "opt-simd",
+    "ape", "id3v1", "id3v2"
+] }
+symphonia-adapter-libopus = { version = "0.3", features = ["bundled"] }
+oxideav-tta = { version = "0.0.4", default-features = false }
+wavicle = { version = "0.1.0", default-features = false, features = ["decode"] }
+
+[build-dependencies]
+cc = "1.2"
