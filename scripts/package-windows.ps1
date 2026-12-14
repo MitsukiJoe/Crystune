@@ -89,7 +89,11 @@ $publicFiles = @(
     @{ Source = (Join-Path $projectRoot "docs\windows-queue-en.webp"); Relative = "docs\windows-queue-en.webp" },
     @{ Source = (Join-Path $projectRoot "docs\windows-player-zh.webp"); Relative = "docs\windows-player-zh.webp" },
     @{ Source = (Join-Path $projectRoot "docs\windows-player-en.webp"); Relative = "docs\windows-player-en.webp" },
-    @{ Source = (Join-Path $projectRoot "docs\windows-mini.webp"); Relative = "docs\windows-mini.webp" }
+    @{ Source = (Join-Path $projectRoot "docs\windows-mini.webp"); Relative = "docs\windows-mini.webp" },
+    @{ Source = (Join-Path $projectRoot "docs\crystune-icon.svg"); Relative = "docs\crystune-icon.svg" },
+    @{ Source = (Join-Path $projectRoot "docs\crystune-themes.svg"); Relative = "docs\crystune-themes.svg" },
+    @{ Source = (Join-Path $projectRoot "docs\download-zh.svg"); Relative = "docs\download-zh.svg" },
+    @{ Source = (Join-Path $projectRoot "docs\download-en.svg"); Relative = "docs\download-en.svg" }
 )
 
 foreach ($file in $publicFiles) {

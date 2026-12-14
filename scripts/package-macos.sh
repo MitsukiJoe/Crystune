@@ -41,7 +41,9 @@ done
 for entry in README.md README.en.md LICENSE THIRD_PARTY_NOTICES.md \
              docs/packaging.md docs/codec-matrix.md docs/release-notes.md \
              docs/windows-queue-zh.webp docs/windows-queue-en.webp \
-             docs/windows-player-zh.webp docs/windows-player-en.webp docs/windows-mini.webp; do
+             docs/windows-player-zh.webp docs/windows-player-en.webp docs/windows-mini.webp \
+             docs/crystune-icon.svg docs/crystune-themes.svg \
+             docs/download-zh.svg docs/download-en.svg; do
   [[ -f "$entry" && ! -L "$entry" ]] || exit 1
   cp "$entry" "$package/$entry"
 done

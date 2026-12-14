@@ -31,8 +31,9 @@ python3 -B scripts/test_third_party.py -v
 - 根目录中的 `README.md`、`README.en.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。
 - `docs/` 下的 [格式说明](codec-matrix.md)、`packaging.md` 和 [Windows 预览版说明](release-notes.md)。
 - `docs/` 下的五张 Windows 界面截图。大封面与队列使用 `windows-queue-zh.webp`、`windows-queue-en.webp`，浅色主窗口使用 `windows-player-zh.webp`、`windows-player-en.webp`。两种语言共用 `windows-mini.webp`。
+- `docs/` 下的四枚本地 SVG 视觉素材：应用图标 `crystune-icon.svg`、六套主题色卡 `crystune-themes.svg`，以及中英文下载按钮 `download-zh.svg`、`download-en.svg`。
 
-截图中的曲目、艺人和专辑为演示数据。音频文件不会随包分发。两端的工作流均在上传前检查 ZIP 内的本地文档链接和截图。Windows 上可运行以下命令复查。
+截图中的曲目、艺人和专辑为演示数据。音频文件不会随包分发。两端的工作流均在上传前通过 `scripts/check-package-docs.py` 检查 ZIP 内的 Markdown 与 HTML 本地文档链接、截图和 SVG 素材。Windows 上可运行以下命令复查。
 
 ```powershell
 python -B scripts/check-package-docs.py dist/Crystune-0.1.0-windows-x64.zip
