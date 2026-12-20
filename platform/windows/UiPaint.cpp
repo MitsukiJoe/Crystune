@@ -74,7 +74,53 @@ ComPtr<IWICFormatConverter> scaleWicPbgra(IWICImagingFactory* wic, IWICBitmapSou
 
 }  // namespace
 
+const ControlTextCache::Run* ControlTextCache::measure(IDWriteFactory* factory,
+                                                       IDWriteTextFormat* format,
+                                                       const wchar_t* text) {
+    if (!factory || !format || !text || !*text) return nullptr;
+    for (const Run& run : runs) {
+        if (run.format == format && run.text == text) return &run;
+    }
+    // Overhangs are signed distances from the layout edges. Center the ink,
+    // including font fallback, rather than the line box and its descender gap.
+    constexpr float w = 240.0f, h = 64.0f;
+    ComPtr<IDWriteTextLayout> layout;
+    DWRITE_OVERHANG_METRICS o{};
+    if (FAILED(factory->CreateTextLayout(text, static_cast<UINT32>(wcslen(text)), format, w, h,
+                                         &layout)) ||
+        FAILED(layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+        FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)) ||
+        FAILED(layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)) ||
+        FAILED(layout->GetOverhangMetrics(&o))) {
+        return nullptr;
+    }
+    if (runs.size() >= 64) runs.clear();
+    runs.push_back({format, text, std::move(layout), w + o.left + o.right, o.left,
+                    (o.top - h - o.bottom) * 0.5f});
+    return &runs.back();
+}
+
+float ControlTextCache::draw(ID2D1RenderTarget* rt, IDWriteFactory* factory,
+                             IDWriteTextFormat* format, const wchar_t* text, const RectF& rect,
+                             const Color& color, float prefix) {
+    const Run* run = measure(factory, format, text);
+    if (!run || run->width + prefix > rect.Width) {
+        drawText(rt, factory, format, text,
+                 RectF(rect.X + prefix, rect.Y, rect.Width - prefix, rect.Height), color,
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        return rect.X;
+    }
+    const float left = rect.X + (rect.Width - prefix - run->width) * 0.5f;
+    if (auto brush = solidBrush(rt, color)) {
+        const auto origin = D2D1::Point2F(left + prefix + run->offsetX,
+                                         rect.Y + rect.Height * 0.5f + run->offsetY);
+        rt->DrawTextLayout(origin, run->layout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    }
+    return left;
+}
+
 void TextFormats::reset() {
+    transport.runs.clear();
     brand.Reset();
     brandCompact.Reset();
     title.Reset();
@@ -134,6 +180,7 @@ bool TextFormats::ensure(IDWriteFactory* factory, float scale, const wchar_t* sy
 }
 
 void SettingsTextFormats::reset() {
+    controls.runs.clear();
     title.Reset();
     group.Reset();
     section.Reset();

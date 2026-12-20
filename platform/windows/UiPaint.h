@@ -149,7 +149,27 @@ BackdropAnalysis computeBackdropLumaAndBlur(std::uint8_t* pbgraPixels, int width
 DecodedCoverBuffers decodeCoverBuffersFromMemory(const std::uint8_t* data, std::size_t size,
                                                  std::uint32_t maxDisplayPx);
 
+// Cache only the small, fixed vocabulary of controls. Layouts use logical
+// coordinates and are released with their font set on language/DPI changes.
+struct ControlTextCache {
+    struct Run {
+        IDWriteTextFormat* format;
+        std::wstring text;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float width;
+        float offsetX;
+        float offsetY;
+    };
+    std::vector<Run> runs;
+    const Run* measure(IDWriteFactory* factory, IDWriteTextFormat* format, const wchar_t* text);
+    // Reserve space for an optional leading icon. Return the left edge of the
+    // centered icon + label group for the caller drawing the icon.
+    float draw(ID2D1RenderTarget* rt, IDWriteFactory* factory, IDWriteTextFormat* format,
+               const wchar_t* text, const RectF& rect, const Color& color, float prefix = 0);
+};
+
 struct TextFormats {
+    ControlTextCache transport;
     float dpiScale = 0.0f;
     bool chineseUi = false;
     bool ready = false;
@@ -174,6 +194,7 @@ struct TextFormats {
 };
 
 struct SettingsTextFormats {
+    ControlTextCache controls;
     float dpiScale = 0.0f;
     bool chineseUi = false;
     bool ready = false;

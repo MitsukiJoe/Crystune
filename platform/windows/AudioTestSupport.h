@@ -44,14 +44,16 @@ void writeLittle(std::ofstream& output, T value) {
     output.write(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-inline std::filesystem::path makeSilentWav(uint32_t seconds = 1) {
+inline std::filesystem::path makeSilentWav(uint32_t seconds = 1, uint32_t sampleRate = 44'100,
+                                         int16_t marker = 0, uint32_t extraFrames = 0) {
     constexpr uint16_t channels = 2;
-    constexpr uint32_t sampleRate = 44'100;
     constexpr uint16_t bits = 16;
     constexpr uint16_t blockAlign = channels * (bits / 8);
-    const uint32_t dataBytes = seconds * sampleRate * blockAlign;
+    const uint32_t dataBytes = (seconds * sampleRate + extraFrames) * blockAlign;
     const auto path = std::filesystem::temp_directory_path() /
-        (L"crystune-smoke-" + std::to_wstring(GetCurrentProcessId()) + L".wav");
+        (L"crystune-smoke-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(sampleRate) + L"-" + std::to_wstring(seconds) + L"-" +
+         std::to_wstring(marker) + L"-" + std::to_wstring(extraFrames) + L".wav");
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     output.write("RIFF", 4); writeLittle(output, 36u + dataBytes);
     output.write("WAVEfmt ", 8); writeLittle(output, 16u);
@@ -59,9 +61,14 @@ inline std::filesystem::path makeSilentWav(uint32_t seconds = 1) {
     writeLittle(output, sampleRate); writeLittle(output, sampleRate * blockAlign);
     writeLittle(output, blockAlign); writeLittle(output, bits);
     output.write("data", 4); writeLittle(output, dataBytes);
-    std::vector<char> silence(dataBytes, 0);
-    if (!silence.empty()) {
-        output.write(silence.data(), static_cast<std::streamsize>(silence.size()));
+    std::vector<int16_t> pcm(dataBytes / sizeof(int16_t), marker);
+    if (marker != 0) {
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(marker + i % 251);
+        }
+    }
+    if (!pcm.empty()) {
+        output.write(reinterpret_cast<const char*>(pcm.data()), dataBytes);
     }
     if (!output) throw std::runtime_error("failed to create smoke-test WAV");
     return path;

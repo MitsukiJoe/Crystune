@@ -19,6 +19,16 @@ LGPL = MPC / "COPYING.LESSER"
 HEADER = MPC / "include/mpc/minimax.h"
 SOURCE_ZIP = "docs/third-party-sources.zip"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+# These ZIP reader crates include their own notices or attribution format.
+# Keep the selected grant verbatim rather than merging it into the MIT list.
+UPDATE_LICENSES = {
+    ("rawzip", "MIT"): (
+        "MIT", "LICENSE.txt", "2af4d13698993a15849a869b4c2ed4954cf251768ad145f371774adb96697e0c"),
+    ("miniz_oxide", "MIT OR Zlib OR Apache-2.0"): (
+        "MIT", "LICENSE-MIT.md", "ac9859ce4e9a80a4846ee0b453981427f4fc2ba9ac7d0e568de61ab80a53d86d"),
+    ("adler2", "0BSD OR MIT OR Apache-2.0"): (
+        "0BSD", "LICENSE-0BSD", "a21c914647d33e48cb4d213dfb0749dbb45491514da9d3a8ffc4763cf456217d"),
+}
 
 # Keep this list independent of the local filesystem and Git. A release can
 # be built from a source archive, and stray work files must never leak into it.
@@ -192,6 +202,12 @@ def render(packages):
                 raise ValueError("Review the bundled Opus source and notices")
             opus += [f"## Opus {match[1]} and opusic-sys · BSD-3-Clause", origin,
                      license_block(read(directory / "LICENSE"))]
+        elif (name, terms) in UPDATE_LICENSES:
+            grant_name, filename, digest = UPDATE_LICENSES[name, terms]
+            text = read(directory / filename)
+            if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+                raise ValueError(f"Review the changed {grant_name} text in {name}")
+            extra += [f"## {name} · {grant_name}", origin, license_block(text)]
         elif terms in {"MIT", "MIT OR Apache-2.0", "Zlib OR Apache-2.0 OR MIT"} or (
                 name == "encoding_rs" and terms == "(Apache-2.0 OR MIT) AND BSD-3-Clause"):
             credits, body, license_file = mit_notice(directory)

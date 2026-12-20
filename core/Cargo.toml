@@ -1,6 +1,6 @@
 [package]
 name = "crystune-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # Source package includes the BSD decoder and its LGPL-licensed minimax.h.
 license = "MIT AND BSD-3-Clause AND LGPL-2.1-or-later"
@@ -20,6 +20,10 @@ symphonia = { version = "0.6", default-features = false, features = [
 symphonia-adapter-libopus = { version = "0.3", features = ["bundled"] }
 oxideav-tta = { version = "0.0.4", default-features = false }
 wavicle = { version = "0.1.0", default-features = false, features = ["decode"] }
+
+[target.'cfg(windows)'.dependencies]
+rawzip = "0.5.3"
+miniz_oxide = "0.9.1"
 
 [build-dependencies]
 cc = "1.2"

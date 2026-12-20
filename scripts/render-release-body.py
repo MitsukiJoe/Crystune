@@ -16,19 +16,23 @@ def build_body(tag: str, version: str, repo: str, sha256_line: str, previous_tag
     """Build the markdown body for a GitHub Release."""
     asset_zip = f"Crystune-{version}-windows-x64.zip"
     asset_sha = f"{asset_zip}.sha256"
+    asset_sig = f"{asset_zip}.sig"
     base_dl = f"https://github.com/{repo}/releases/download/{tag}"
     base_blob = f"https://github.com/{repo}/blob/{tag}"
 
     lines = [
-        "Windows x64 便携版，解压即可运行（暂未进行代码签名）。  ",
-        "Portable Windows x64 build — extract and run (unsigned; press `Ctrl+,` → **常规与窗口 → 界面语言 → English** to switch language).",
+        "Windows x64 便携版。更新包已签名，EXE 未做 Authenticode 代码签名。  ",
+        "Portable Windows x64 build with a signed update archive. The EXE has no Authenticode signature.",
         "",
         "| 平台 / Platform | 下载 / Download | 说明 / Notes |",
         "| --- | --- | --- |",
         (
             f"| Windows x64 | [{asset_zip}]({base_dl}/{asset_zip}) | "
-            f"Windows 10 / 11 (64-bit) · [SHA-256]({base_dl}/{asset_sha}) |"
+            f"Windows 10 / 11 (64-bit) · [SHA-256]({base_dl}/{asset_sha}) · "
+            f"[更新签名 / Signature]({base_dl}/{asset_sig}) |"
         ),
+        "",
+        "Press `Ctrl+,` → **常规与窗口 → 界面语言 → English** to switch language.",
         "",
         f"- 使用说明、快捷键与支持格式见 [README]({base_blob}/README.md) / [English README]({base_blob}/README.en.md)",
         f"- 校验方法与本地数据说明见 [release-notes.md]({base_blob}/docs/release-notes.md)",
@@ -45,8 +49,8 @@ def build_body(tag: str, version: str, repo: str, sha256_line: str, previous_tag
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="Release Git tag (e.g. v0.1.0)")
-    parser.add_argument("--version", required=True, help="Package version without leading v (e.g. 0.1.0)")
+    parser.add_argument("--tag", required=True, help="Release Git tag (e.g. v0.2.0)")
+    parser.add_argument("--version", required=True, help="Package version without leading v (e.g. 0.2.0)")
     parser.add_argument("--repo", required=True, help="GitHub repository owner/name")
     parser.add_argument("--sha256-file", required=True, help="Path to the generated .zip.sha256 file")
     parser.add_argument("--previous-tag", default="", help="Optional previous Git tag for compare link")

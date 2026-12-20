@@ -10,44 +10,59 @@ use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     os::raw::{c_char, c_int, c_void},
     ptr,
-    sync::Once,
+    sync::{LazyLock, Mutex, Once},
 };
 
 use symphonia::core::{
+    audio::{Audio, GenericAudioBufferRef},
     codecs::audio::{
-        well_known::{CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS},
+        well_known::{CODEC_ID_AAC, CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS},
         AudioDecoder, AudioDecoderOptions,
     },
     codecs::registry::CodecRegistry,
     common::Limit,
     errors::Error,
-    formats::{probe::Hint, Attachment, FileAttachment, FormatReader, SeekMode, SeekTo, TrackType},
+    formats::{
+        probe::Hint, well_known::FORMAT_ID_ISOMP4, Attachment, FileAttachment, FormatReader,
+        SeekMode, SeekTo, TrackType,
+    },
     io::MediaSourceStream,
     meta::{
-        ChapterGroup, ChapterGroupItem, MetadataContainer, MetadataOptions, StandardTag,
-        StandardVisualKey, Tag, Visual,
+        ChapterGroup, ChapterGroupItem, MetadataContainer, MetadataOptions, MetadataRevision,
+        StandardTag, StandardVisualKey, Tag, Visual,
     },
-    units::{Time, TimeBase},
+    units::{Time, TimeBase, Timestamp},
 };
 use symphonia_adapter_libopus::OpusDecoder;
 
+mod mp4_edit;
 mod wavpack;
+
+// Compile the Windows-only ZIP reader into the existing static library so the
+// player needs neither a second Rust runtime nor an external extraction tool.
+#[cfg(windows)]
+#[path = "../../platform/windows/update_zip.rs"]
+mod update_zip;
 use wavpack::WavPackState;
 
 struct SymphoniaState {
     path: String,
-    format: Box<dyn FormatReader>,
+    // FormatReader::metadata needs mutable access even for a read-only
+    // C artwork query. Audio reads and seeks have exclusive access and
+    // use get_mut(), which never acquires the lock.
+    format: Mutex<Box<dyn FormatReader>>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
     info: player_info,
     metadata: player_metadata,
-    artwork: Vec<u8>,
+    packet_artwork: Vec<u8>,
     chapters: Vec<PlayerChapterData>,
-    pending: Vec<f32>,
-    pending_offset: usize,
+    // Unconsumed frame indices in AudioDecoder::last_decoded().
+    pending: std::ops::Range<usize>,
     position_frames: u64,
     seek_skip_frames: u64,
     time_base: Option<TimeBase>,
+    presentation: Option<mp4_edit::Presentation>,
     sequential_seek: bool,
     eof: bool,
 }
@@ -528,20 +543,30 @@ fn rewind_audio_track(format: &mut dyn FormatReader, track_id: u32) {
     );
 }
 
-fn apply_artwork_bytes(
-    output: &mut player_metadata,
-    artwork: &mut Vec<u8>,
-    data: &[u8],
-    media_type: Option<&str>,
-) {
-    artwork.clear();
-    artwork.extend_from_slice(data);
+fn track_metadata(revision: &MetadataRevision, track_id: u32) -> Option<&MetadataContainer> {
+    revision
+        .per_track
+        .iter()
+        .find(|t| t.track_id == u64::from(track_id))
+        .map(|t| &t.metadata)
+}
+
+fn cover_visual(revision: &MetadataRevision, track_id: u32) -> Option<&Visual> {
+    pick_visual(
+        track_metadata(revision, track_id)
+            .into_iter()
+            .chain(std::iter::once(&revision.media)),
+    )
+    .filter(|v| !v.data.is_empty() && v.data.len() <= MAX_ARTWORK_BYTES)
+}
+
+fn describe_artwork(output: &mut player_metadata, data: &[u8], media_type: Option<&str>) {
     if let Some(media_type) = media_type.map(str::trim).filter(|value| !value.is_empty()) {
         copy_text(&mut output.artwork_media_type, media_type);
     } else if let Some(guessed) = mime_from_image_magic(data) {
         copy_text(&mut output.artwork_media_type, guessed);
     }
-    output.artwork_size = artwork.len() as u64;
+    output.artwork_size = data.len() as u64;
 }
 
 fn extract_metadata(format: &mut dyn FormatReader, track_id: u32) -> (player_metadata, Vec<u8>) {
@@ -554,52 +579,35 @@ fn extract_metadata(format: &mut dyn FormatReader, track_id: u32) -> (player_met
             for tag in &revision.media.tags {
                 apply_tag(&mut output, tag);
             }
-            if let Some(track) = revision
-                .per_track
-                .iter()
-                .find(|track| track.track_id == u64::from(track_id))
-            {
-                for tag in &track.metadata.tags {
+            if let Some(track) = track_metadata(revision, track_id) {
+                for tag in &track.tags {
                     apply_tag(&mut output, tag);
                 }
             }
-
-            let track_container = revision
-                .per_track
-                .iter()
-                .find(|track| track.track_id == u64::from(track_id))
-                .map(|track| &track.metadata);
-            if let Some(visual) = pick_visual(
-                track_container
-                    .into_iter()
-                    .chain(std::iter::once(&revision.media)),
-            ) {
-                apply_artwork_bytes(
-                    &mut output,
-                    &mut artwork,
-                    &visual.data,
-                    visual.media_type.as_deref(),
-                );
+            // The current metadata revision and attachments stay in the
+            // demuxer. Only packet-based pictures need a separate buffer.
+            if let Some(visual) = cover_visual(revision, track_id) {
+                describe_artwork(&mut output, &visual.data, visual.media_type.as_deref());
+                return (output, artwork);
             }
         }
     }
 
-    // MKV/WebM stores covers as Matroska attachments, not metadata visuals.
-    if artwork.is_empty() {
-        if let Some(file) = pick_attachment_cover(format) {
-            let media_type = file
-                .media_type
-                .as_deref()
-                .filter(|value| value.trim().to_ascii_lowercase().starts_with("image/"));
-            apply_artwork_bytes(&mut output, &mut artwork, &file.data, media_type);
-        }
+    // MKV/WebM stores covers as Matroska attachments.
+    if let Some(file) = pick_attachment_cover(format) {
+        let media_type = file
+            .media_type
+            .as_deref()
+            .filter(|value| value.trim().to_ascii_lowercase().starts_with("image/"));
+        describe_artwork(&mut output, &file.data, media_type);
+        return (output, artwork);
     }
 
-    // Many tools (including ffmpeg) embed MKV covers as attached-pic video
-    // streams (often V_PNG / MJPEG) instead of Attachments elements.
-    if artwork.is_empty() && !cover_packet_candidate_ids(format, track_id).is_empty() {
+    // An attached-picture video packet is consumed during extraction.
+    if !cover_packet_candidate_ids(format, track_id).is_empty() {
         if let Some((data, mime)) = extract_cover_from_packets(format, track_id) {
-            apply_artwork_bytes(&mut output, &mut artwork, &data, Some(mime));
+            describe_artwork(&mut output, &data, Some(mime));
+            artwork = data;
         }
         rewind_audio_track(format, track_id);
     }
@@ -1105,10 +1113,15 @@ fn open_path(path: &str) -> Result<player_handle, String> {
         .and_then(|params| params.audio())
         .ok_or_else(|| "missing audio codec parameters".to_owned())?
         .clone();
-    let mut codecs = CodecRegistry::new();
-    symphonia::default::register_enabled_codecs(&mut codecs);
-    codecs.register_audio_decoder::<OpusDecoder>();
-    let decoder = codecs
+    // Registration is immutable after startup. Each track gets an independent
+    // decoder, including when the next file is opened on a prefetch worker.
+    static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
+        let mut codecs = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut codecs);
+        codecs.register_audio_decoder::<OpusDecoder>();
+        codecs
+    });
+    let decoder = CODECS
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
     let sample_rate = params
@@ -1122,9 +1135,23 @@ fn open_path(path: &str) -> Result<player_handle, String> {
     if sample_rate == 0 || channels == 0 {
         return Err("unsupported symphonia stream parameters".to_owned());
     }
+    let presentation = if params.codec == CODEC_ID_AAC
+        && format.format_info().format == FORMAT_ID_ISOMP4
+        && track.delay.is_none()
+        && track.padding.is_none()
+        && time_base.is_some_and(|tb| tb.numer.get() == 1 && tb.denom.get() == sample_rate)
+    {
+        num_frames.and_then(|frames| {
+            mp4_edit::for_track(path, format.as_mut(), track_id, sample_rate, frames)
+        })
+    } else {
+        None
+    };
     let (metadata, artwork) = extract_metadata(format.as_mut(), track_id);
     let chapters = extract_chapters(format.as_mut());
-    let duration_ms = if duration_ms == 0 {
+    let duration_ms = if let Some(edit) = presentation {
+        (u128::from(edit.frames) * 1000 / u128::from(sample_rate)).min(u128::from(u64::MAX)) as u64
+    } else if duration_ms == 0 {
         num_frames
             .map(|frames| ((u128::from(frames) * 1_000) / u128::from(sample_rate)) as u64)
             .unwrap_or(0)
@@ -1134,7 +1161,7 @@ fn open_path(path: &str) -> Result<player_handle, String> {
     Ok(player_handle {
         state: DecoderState::Symphonia(SymphoniaState {
             path: path.to_owned(),
-            format,
+            format: Mutex::new(format),
             decoder,
             track_id,
             info: player_info {
@@ -1143,28 +1170,41 @@ fn open_path(path: &str) -> Result<player_handle, String> {
                 duration_ms,
             },
             metadata,
-            artwork,
+            packet_artwork: artwork,
             chapters,
-            pending: Vec::new(),
-            pending_offset: 0,
+            pending: 0..0,
             position_frames: 0,
-            seek_skip_frames: 0,
+            seek_skip_frames: presentation.map_or(0, |edit| edit.start),
             time_base,
+            presentation,
             sequential_seek: matches!(params.codec, CODEC_ID_ADPCM_IMA_WAV | CODEC_ID_ADPCM_MS),
             eof: false,
         }),
     })
 }
 
-fn fill_symphonia_pending(state: &mut SymphoniaState) -> Result<bool, String> {
-    while state.pending_offset >= state.pending.len() && !state.eof {
-        state.pending.clear();
-        state.pending_offset = 0;
-        let packet = match state.format.next_packet() {
+fn read_symphonia(state: &mut SymphoniaState, out: &mut [f32]) -> Result<usize, String> {
+    let channels = usize::from(state.info.channels);
+    while state.pending.is_empty() {
+        if state.eof {
+            return Ok(0);
+        }
+        if state
+            .presentation
+            .is_some_and(|edit| state.position_frames >= edit.frames)
+        {
+            state.eof = true;
+            return Ok(0);
+        }
+        let format = state
+            .format
+            .get_mut()
+            .map_err(|_| "unavailable format reader")?;
+        let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => {
                 state.eof = true;
-                return Ok(false);
+                return Ok(0);
             }
             Err(Error::ResetRequired) => return Err("decoder reset required".to_owned()),
             Err(e) => return Err(format!("read packet: {e}")),
@@ -1182,17 +1222,42 @@ fn fill_symphonia_pending(state: &mut SymphoniaState) -> Result<bool, String> {
             return Err("stream parameters changed mid-track".to_owned());
         }
         let frames = decoded.frames();
-        if frames == 0 {
-            continue;
-        }
-        decoded.copy_to_vec_interleaved::<f32>(&mut state.pending);
-        if state.seek_skip_frames > 0 {
-            let skip = state.seek_skip_frames.min(frames as u64) as usize;
-            state.pending_offset = skip * state.info.channels as usize;
-            state.seek_skip_frames -= skip as u64;
-        }
+        let skip = state.seek_skip_frames.min(frames as u64) as usize;
+        state.seek_skip_frames -= skip as u64;
+        let count = if let Some(edit) = state.presentation {
+            (edit.frames - state.position_frames).min((frames - skip) as u64) as usize
+        } else {
+            frames - skip
+        };
+        state.pending = skip..skip + count;
     }
-    Ok(state.pending_offset < state.pending.len())
+
+    // The decoder owns its planar packet until the next decode or reset.
+    // Interleave just the requested range directly into the caller's PCM
+    // buffer, including reads smaller than a packet and partial final edits.
+    let decoded = state.decoder.last_decoded();
+    if decoded.num_planes() != channels || state.pending.end > decoded.frames() {
+        return Err("invalid decoded frame range".to_owned());
+    }
+    let count = state.pending.len().min(out.len() / channels);
+    let range = state.pending.start..state.pending.start + count;
+    let dst = &mut out[..count * channels];
+    use GenericAudioBufferRef::*;
+    match decoded {
+        U8(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        U16(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        U24(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        U32(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        S8(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        S16(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        S24(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        S32(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        F32(b) => b.slice(range).copy_to_slice_interleaved(dst),
+        F64(b) => b.slice(range).copy_to_slice_interleaved(dst),
+    }
+    state.pending.start += count;
+    state.position_frames = state.position_frames.saturating_add(count as u64);
+    Ok(count)
 }
 
 fn fill_tta_pending(state: &mut TtaState) -> Result<bool, String> {
@@ -1450,21 +1515,41 @@ pub unsafe extern "C" fn player_core_artwork_copy(
     if handle.is_null() {
         return -1;
     }
-    let artwork: &[u8] = match &(*handle).state {
-        DecoderState::Symphonia(state) => &state.artwork,
-        DecoderState::Tta(_) => &[],
-        DecoderState::WavPack(_) => &[],
-        DecoderState::Musepack(_) => &[],
-        DecoderState::Ape(_) => &[],
+    let DecoderState::Symphonia(state) = &(*handle).state else {
+        return 0;
     };
-    if artwork.is_empty() {
+    let size = state.metadata.artwork_size;
+    if size == 0 {
         return 0;
     }
-    if out.is_null() || capacity < artwork.len() as u64 {
+    if out.is_null() || capacity < size {
         return -2;
     }
-    ptr::copy_nonoverlapping(artwork.as_ptr(), out, artwork.len());
-    artwork.len().min(i64::MAX as usize) as i64
+    let copy = |bytes: &[u8]| {
+        // Report only the picture advertised by this handle. Never write
+        // through a stale capacity after reading new stream metadata.
+        if bytes.len() as u64 != size {
+            return -2;
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+        size as i64
+    };
+    if !state.packet_artwork.is_empty() {
+        return copy(&state.packet_artwork);
+    }
+    let Ok(mut format) = state.format.lock() else {
+        return -1;
+    };
+    // current() preserves the revision chosen at open, even if later
+    // packets have appended metadata to the log.
+    if let Some(visual) = format
+        .metadata()
+        .current()
+        .and_then(|rev| cover_visual(rev, state.track_id))
+    {
+        return copy(&visual.data);
+    }
+    pick_attachment_cover(format.as_ref()).map_or(0, |file| copy(&file.data))
 }
 
 fn chapters_for_handle(handle: &player_handle) -> &[PlayerChapterData] {
@@ -1543,10 +1628,18 @@ pub unsafe extern "C" fn player_core_read_f32(
     if channels == 0 {
         return -1;
     }
+    let Some(sample_count) = (max_frames as usize).checked_mul(channels) else {
+        return -1;
+    };
+    if sample_count > isize::MAX as usize / std::mem::size_of::<f32>() {
+        return -1;
+    }
+    if let DecoderState::Symphonia(state) = state {
+        return read_symphonia(state, std::slice::from_raw_parts_mut(out, sample_count))
+            .map(|frames| frames as i32)
+            .unwrap_or(-2);
+    }
     if let DecoderState::WavPack(state) = state {
-        let Some(sample_count) = (max_frames as usize).checked_mul(channels) else {
-            return -1;
-        };
         return state
             .read(std::slice::from_raw_parts_mut(out, sample_count))
             .map(|frames| frames as i32)
@@ -1559,16 +1652,7 @@ pub unsafe extern "C" fn player_core_read_f32(
         return unsafe { crystune_mpc_read_f32(state.decoder, out, max_frames) };
     }
     let (pending, pending_offset, position_frames) = match state {
-        DecoderState::Symphonia(state) => {
-            if fill_symphonia_pending(state).is_err() {
-                return -2;
-            }
-            (
-                &state.pending,
-                &mut state.pending_offset,
-                &mut state.position_frames,
-            )
-        }
+        DecoderState::Symphonia(_) => unreachable!(),
         DecoderState::Tta(state) => {
             if fill_tta_pending(state).is_err() {
                 return -2;
@@ -1701,17 +1785,37 @@ pub unsafe extern "C" fn player_core_seek_ms(handle: *mut player_handle, positio
                 state.eof = at_end;
                 return 0;
             }
-            let seeked = match state.format.seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
+            // AAC overlap-add requires the previous access unit even for
+            // seeks exactly on packet boundaries. Discard preroll plus the
+            // intra-packet offset in frames, never in rounded milliseconds.
+            let target_frame = (u128::from(seek_ms) * u128::from(state.info.sample_rate) / 1000)
+                .min(u128::from(u64::MAX)) as u64;
+            let media_frame = state
+                .presentation
+                .map(|edit| edit.start + target_frame.min(edit.frames));
+            if let Some(edit) = state.presentation.filter(|_| at_end) {
+                state.pending = 0..0;
+                state.eof = true;
+                state.position_frames = edit.frames;
+                return 0;
+            }
+            let to = match media_frame {
+                Some(frame) => SeekTo::Timestamp {
+                    ts: Timestamp::new(frame.saturating_sub(1024) as i64),
+                    track_id: state.track_id,
+                },
+                None => SeekTo::Time {
                     time: Time::from_millis_u64(seek_ms),
                     track_id: Some(state.track_id),
                 },
-            ) {
+            };
+            let Ok(format) = state.format.get_mut() else {
+                return -2;
+            };
+            let seeked = match format.seek(SeekMode::Accurate, to) {
                 Ok(seeked) => seeked,
                 Err(_) if duration_ms > 0 && seek_ms.saturating_add(500) >= duration_ms => {
-                    state.pending.clear();
-                    state.pending_offset = 0;
+                    state.pending = 0..0;
                     state.eof = true;
                     state.seek_skip_frames = 0;
                     state.position_frames =
@@ -1723,22 +1827,27 @@ pub unsafe extern "C" fn player_core_seek_ms(handle: *mut player_handle, positio
             };
 
             state.decoder.reset();
-            state.pending.clear();
-            state.pending_offset = 0;
+            state.pending = 0..0;
             state.eof = at_end;
-            state.seek_skip_frames = state.time_base.map_or(0, |base| {
-                let delta = seeked.required_ts.saturating_delta(seeked.actual_ts).get();
-                let ticks = u128::from(delta.max(0) as u64);
-                let frames = ticks
-                    .saturating_mul(u128::from(base.numer.get()))
-                    .saturating_mul(u128::from(state.info.sample_rate))
-                    / u128::from(base.denom.get());
-                frames.min(u128::from(u64::MAX)) as u64
-            });
-            state.position_frames = ((u128::from(if at_end { duration_ms } else { seek_ms })
-                * u128::from(state.info.sample_rate))
-                / 1_000)
-                .min(u128::from(u64::MAX)) as u64;
+            state.seek_skip_frames = if let Some(frame) = media_frame {
+                frame.saturating_sub(seeked.actual_ts.get().max(0) as u64)
+            } else {
+                state.time_base.map_or(0, |base| {
+                    let delta = seeked.required_ts.saturating_delta(seeked.actual_ts).get();
+                    let ticks = u128::from(delta.max(0) as u64);
+                    let frames = ticks
+                        .saturating_mul(u128::from(base.numer.get()))
+                        .saturating_mul(u128::from(state.info.sample_rate))
+                        / u128::from(base.denom.get());
+                    frames.min(u128::from(u64::MAX)) as u64
+                })
+            };
+            state.position_frames = if at_end {
+                ((u128::from(duration_ms) * u128::from(state.info.sample_rate)) / 1_000)
+                    .min(u128::from(u64::MAX)) as u64
+            } else {
+                target_frame
+            };
             0
         }
         DecoderState::Tta(state) => {
@@ -1915,6 +2024,38 @@ mod tests {
     }
 
     #[test]
+    fn pcm_mixed_read_sizes_preserve_samples_and_output_bounds() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("crystune-blocks-{nonce}.wav"));
+        let wav = tiny_stereo_wav(49_123);
+        fs::write(&path, &wav).unwrap();
+        let mut h = open_path(path.to_str().unwrap()).unwrap();
+        let mut out = vec![0f32; 8192 * 2 + 1];
+        let mut pos = 44;
+        for want in [16, 8192, 1, 123, 4096].into_iter().cycle() {
+            out.fill(f32::NAN);
+            let frames = unsafe { player_core_read_f32(&mut h, out.as_mut_ptr(), want) };
+            assert!((0..=want as i32).contains(&frames));
+            let count = 2 * frames as usize;
+            assert!(out[count..].iter().all(|v| v.is_nan()));
+            if frames == 0 {
+                break;
+            }
+            for &value in &out[..count] {
+                let sample = i16::from_le_bytes([wav[pos], wav[pos + 1]]);
+                assert_eq!(value, f32::from(sample) / 32768.0);
+                pos += 2;
+            }
+        }
+        assert_eq!(pos, wav.len());
+        drop(h);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn c_api_decodes_pcm_wav_to_f32() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1997,6 +2138,100 @@ mod tests {
             player_core_close(handle);
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg to generate an AAC edit list"]
+    fn ffmpeg_aac_edit_list_matches_pcm_and_seek_positions() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("crystune-edits-{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("test.wav");
+        let mp4 = dir.join("test.m4a");
+        fs::write(&wav, tiny_stereo_wav(44_100)).unwrap();
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&wav)
+            // PNS synthesizes noise from decoder history. Disable it for a
+            // sample-by-sample comparison after random access.
+            .args([
+                "-c:a",
+                "aac",
+                "-aac_pns",
+                "0",
+                "-use_editlist",
+                "1",
+                "-movflags",
+                "+faststart"
+            ])
+            .arg(&mp4)
+            .status()
+            .unwrap()
+            .success());
+        let reference = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&mp4)
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(reference.status.success());
+        // Some reference decoders leave the last partial packet padded.
+        let expected: Vec<_> = reference
+            .stdout
+            .chunks_exact(4)
+            .take(88_200)
+            .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+            .collect();
+        assert_eq!(expected.len(), 88_200);
+        let mut h = open_path(mp4.to_str().unwrap()).unwrap();
+        let mut info = player_info {
+            sample_rate: 0,
+            channels: 0,
+            duration_ms: 0,
+        };
+        unsafe {
+            assert_eq!(player_core_info(&h, &mut info), 0);
+        }
+        assert_eq!(
+            (info.sample_rate, info.channels, info.duration_ms),
+            (44_100, 2, 1000)
+        );
+        let mut block = [0.0; 514];
+        for (i, ms) in [0, 500, 0, 999, 1000].into_iter().enumerate() {
+            if i > 0 {
+                unsafe {
+                    assert_eq!(player_core_seek_ms(&mut h, ms), 0);
+                }
+            }
+            let start = (ms as usize * 44_100 / 1000) * 2;
+            let mut actual = Vec::new();
+            loop {
+                let n = unsafe { player_core_read_f32(&mut h, block.as_mut_ptr(), 257) };
+                assert!((0..=257).contains(&n));
+                if n == 0 {
+                    break;
+                }
+                actual.extend_from_slice(&block[..2 * n as usize]);
+                assert!(actual.len() <= expected.len());
+            }
+            assert_eq!(actual.len(), expected.len() - start, "at {ms} ms");
+            for (&v, &r) in actual.iter().zip(&expected[start..]) {
+                assert!(
+                    (v - r).abs() < 0.001,
+                    "sample mismatch at {ms} ms: {v} vs {r}"
+                );
+            }
+            let mut position = 0;
+            unsafe {
+                assert_eq!(player_core_position_ms(&h, &mut position), 0);
+            }
+            assert_eq!(position, 1000);
+        }
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2229,6 +2464,10 @@ mod tests {
             let mut metadata = player_metadata::default();
             assert_eq!(player_core_metadata(handle, &mut metadata), 0);
             assert_eq!(c_text(&metadata.title), "Crystune Metadata");
+            let DecoderState::Symphonia(state) = &(*handle).state else {
+                panic!()
+            };
+            assert!(state.packet_artwork.is_empty());
             assert_eq!(c_text(&metadata.artist), "Test Artist");
             assert_eq!(c_text(&metadata.album), "Test Album");
             assert_eq!(c_text(&metadata.genre), "Ambient");
@@ -2243,6 +2482,19 @@ mod tests {
                 artwork.len() as i64
             );
             assert_eq!(&artwork[..8], b"\x89PNG\r\n\x1a\n");
+            let mut samples = [0f32; 512];
+            assert!(player_core_read_f32(handle, samples.as_mut_ptr(), 256) > 0);
+            let mut copy = vec![0xCC; artwork.len()];
+            assert_eq!(
+                player_core_artwork_copy(handle, copy.as_mut_ptr(), metadata.artwork_size - 1),
+                -2
+            );
+            assert!(copy.iter().all(|&v| v == 0xCC));
+            assert_eq!(
+                player_core_artwork_copy(handle, copy.as_mut_ptr(), metadata.artwork_size),
+                artwork.len() as i64
+            );
+            assert_eq!(copy, artwork);
             player_core_close(handle);
         }
         fs::remove_dir_all(directory).unwrap();
@@ -2323,6 +2575,10 @@ mod tests {
                 artwork.len() as i64
             );
             assert_eq!(&artwork[..8], b"\x89PNG\r\n\x1a\n");
+            let DecoderState::Symphonia(state) = &(*handle).state else {
+                panic!()
+            };
+            assert!(state.packet_artwork.is_empty());
             let mut pcm = vec![0.0f32; 256];
             assert!(player_core_read_f32(handle, pcm.as_mut_ptr(), 128) > 0);
             player_core_close(handle);

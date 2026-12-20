@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -97,6 +98,8 @@ std::vector<std::uint8_t> makeSolidPbgra(int width, int height, std::uint8_t b, 
 
 int main() {
     // The default filter is shared by Open music and Add to queue.
+    for (auto ext : crystune::defaults::kExtensions)
+        CHECK(PathMatchSpecW((std::wstring(L"music") + ext).c_str(), kAudioFileFilter));
     CHECK(PathMatchSpecW(L"mono.mp1", kAudioFileFilter));
     CHECK(PathMatchSpecW(L"track.MP2", kAudioFileFilter));
     CHECK(PathMatchSpecW(L"track.mp3", kAudioFileFilter));
@@ -378,7 +381,7 @@ int main() {
                 l.navTab[3],        l.coverBackdropToggle, l.cream,         l.dark,
                 l.systemTheme,      l.coverCard,          l.coverFullBleed,  l.queueSide,
                 l.queueBottom,      l.queueRightArtist,   l.queueRightFormat, l.queueRightFolder,
-                l.queueRightNone,
+                l.queueRightNone, l.solidBackgroundToggle,
             };
             for (const RectF& icon : l.appIcon) rects.push_back(icon);
             assertNoPairwiseOverlap(rects, kSettingsLogicalWidth, kSettingsLogicalHeight);
@@ -400,6 +403,9 @@ int main() {
             const auto toggleHit = settingsHitTest(l, l.coverBackdropToggle.X + 10.0f,
                                                    l.coverBackdropToggle.Y + 10.0f);
             CHECK(toggleHit.kind == SettingsHitKind::CoverBackdropToggle);
+            CHECK(l.solidBackgroundToggle.GetBottom() < l.coverBackdropToggle.Y);
+            CHECK(settingsHitTest(l, l.solidBackgroundToggle.X + 20, l.solidBackgroundToggle.Y + 11)
+                      .kind == SettingsHitKind::SolidBackgroundToggle);
         }
 
         // Playback tab fits one screen
@@ -424,12 +430,33 @@ int main() {
             assertNoPairwiseOverlap(
                 {l.close, l.navTab[0], l.navTab[1], l.navTab[2], l.navTab[3], l.chinese,
                  l.english, l.startupCentered, l.startupRemembered, l.closeToTrayOn,
-                 l.closeToTrayOff, l.singleInstanceToggle, l.edgeSnapToggle},
+                 l.closeToTrayOff, l.singleInstanceToggle, l.edgeSnapToggle,
+                 l.autoCheckToggle, l.updateOnExitToggle, l.associationSummary, l.defaultPlayer},
                 kSettingsLogicalWidth, kSettingsLogicalHeight);
+            CHECK(l.associationSummary.GetBottom() < kSettingsHeaderH);
+            CHECK(l.associationSummary.GetRight() < l.defaultPlayer.X);
+            CHECK(settingsHitTest(l, l.associationSummary.X + 8, l.associationSummary.Y + 8).kind ==
+                  SettingsHitKind::AssociationSummary);
+            CHECK(l.defaultPlayer.GetBottom() < kSettingsHeaderH);
+            CHECK(l.defaultPlayer.GetRight() < l.close.X);
+            CHECK(settingsHitTest(l, l.defaultPlayer.X + 8, l.defaultPlayer.Y + 8).kind ==
+                  SettingsHitKind::DefaultPlayer);
+            for (auto tab : {SettingsTab::Appearance, SettingsTab::Playback, SettingsTab::Hotkeys}) {
+                const auto other = buildSettingsLayout(tab, 0.0f, kSettingsLogicalWidth);
+                CHECK(other.defaultPlayer.Width == 0 && other.associationSummary.Width == 0);
+                CHECK(settingsHitTest(other, l.defaultPlayer.X + 8, l.defaultPlayer.Y + 8).kind !=
+                      SettingsHitKind::DefaultPlayer);
+            }
             const auto snapHit =
                 settingsHitTest(l, l.edgeSnapToggle.X + l.edgeSnapToggle.Width * 0.5f,
                                 l.edgeSnapToggle.Y + l.edgeSnapToggle.Height * 0.5f);
             CHECK(snapHit.kind == SettingsHitKind::EdgeSnapToggle);
+            CHECK(l.autoCheckToggle.Y > l.edgeSnapToggle.Y);
+            CHECK(l.updateOnExitToggle.Y > l.autoCheckToggle.Y);
+            CHECK(settingsHitTest(l, l.autoCheckToggle.X + 8, l.autoCheckToggle.Y + 8).kind ==
+                  SettingsHitKind::AutoCheckToggle);
+            CHECK(settingsHitTest(l, l.updateOnExitToggle.X + 8, l.updateOnExitToggle.Y + 8).kind ==
+                  SettingsHitKind::UpdateOnExitToggle);
         }
 
         // Hotkeys tab: all 19 actions placed in 3 groups cleanly
@@ -586,11 +613,262 @@ int main() {
             D2D1_RENDER_TARGET_TYPE_DEFAULT,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
             96.0f);
+        // Compare visible pixels with the center of the clickable area, not the
+        // font's line box. Use white ink on black to isolate text and symbols.
+        {
+            App ui;
+            CHECK(ui.device.initialize());
+            UiPalette contrast{};
+            const Color white(255, 255, 255, 255);
+            contrast.textPrimary = contrast.textSecondary = contrast.textOnAccent = white;
+            contrast.panelTop = contrast.panelBottom = contrast.control = contrast.accent =
+                contrast.accentStrong = Color(255, 0, 0, 0);
+            ComPtr<IWICBitmap> bitmap;
+            CHECK(SUCCEEDED(ui.device.wic->CreateBitmap(200, 128, GUID_WICPixelFormat32bppPBGRA,
+                                                        WICBitmapCacheOnLoad, &bitmap)));
+            ComPtr<ID2D1RenderTarget> target;
+            CHECK(SUCCEEDED(ui.device.factory->CreateWicBitmapRenderTarget(
+                bitmap.Get(), &rtProps, &target)));
+            auto* dw = ui.device.dwrite.Get();
+            for (float scale : {2.0f, 1.5f, 1.25f, 1.0f}) {
+                CHECK(ensureUiFonts(ui, ui.paintResources, scale));
+                CHECK(ensureSettingsFonts(ui, ui.settingsPaintResources, scale));
+                auto centered = [&](const RectF& box, auto paint) {
+                    target->BeginDraw();
+                    target->Clear(D2D1::ColorF(D2D1::ColorF::Black));
+                    target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
+                    paint();
+                    CHECK(SUCCEEDED(target->EndDraw()));
+                    std::vector<UINT32> pixels(200 * 128);
+                    CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr, 800, 800 * 128,
+                                                       reinterpret_cast<BYTE*>(pixels.data()))));
+                    int left = 200, right = 0, top = 128, bottom = 0;
+                    for (int y = 0; y < 128; ++y) {
+                        for (int x = 0; x < 200; ++x) {
+                            if ((pixels[y * 200 + x] & 0xff) < 72) continue;
+                            left = std::min(left, x);
+                            right = std::max(right, x + 1);
+                            top = std::min(top, y);
+                            bottom = std::max(bottom, y + 1);
+                        }
+                    }
+                    CHECK(left < right && top < bottom);
+                    const float dx = (left + right - (box.X + box.GetRight()) * scale) * 0.5f;
+                    const float dy = (top + bottom - (box.Y + box.GetBottom()) * scale) * 0.5f;
+                    if (std::fabs(dx) > 1 || std::fabs(dy) > 1)
+                        std::cerr << "scale " << scale << " ink offset " << dx << ", " << dy << '\n';
+                    CHECK(std::fabs(dx) <= 1 && std::fabs(dy) <= 1);
+                };
+                const auto general = buildSettingsLayout(SettingsTab::General, 0, kSettingsLogicalWidth);
+                for (auto label : {L"简体中文", L"English", L"始终居中", L"记住位置", L"收起到托盘", L"直接退出",
+                                   L"Center", L"Remember", L"Hide to tray", L"Quit app"}) {
+                    const auto text = std::wstring_view(label);
+                    const bool close = text == L"收起到托盘" || text == L"直接退出" ||
+                                       text == L"Hide to tray" || text == L"Quit app";
+                    const RectF segment(8, 8, close ? general.closeToTrayOn.Width : general.chinese.Width, 24);
+                    centered(segment, [&] {
+                        drawSettingsSegmentItem(target.Get(), dw, segment, 1, 0, label,
+                                                ui.settingsPaintResources, contrast);
+                    });
+                }
+                for (const auto& layout : {
+                         computeUiLayout(false, false, QueuePosition::Side, CoverPresentation::Card),
+                         computeUiLayout(false, false, QueuePosition::Side, CoverPresentation::FullBleed),
+                         computeUiLayout(true, false, QueuePosition::Side, CoverPresentation::Card)}) {
+                    const bool compact = layout.fullBleed || layout.isMini;
+                    auto& fonts = ui.paintResources;
+                    auto* play = compact ? fonts.symbol20.Get() : fonts.symbol24.Get();
+                    auto* skip = compact ? fonts.symbol16.Get() : fonts.symbol20.Get();
+                    for (auto glyph : {kGlyphPrevious, kGlyphNext, kGlyphPlay, kGlyphPause}) {
+                        const bool primary = glyph == kGlyphPause || glyph == kGlyphPlay;
+                        const float width = primary ? layout.play.Width : layout.previous.Width;
+                        const RectF button(4, 4, width, width);
+                        centered(button, [&] {
+                            drawButton(target.Get(), dw, button, 0, primary, glyph, primary ? play : skip,
+                                       contrast, 0, fonts.transport);
+                        });
+                    }
+                }
+            }
+        }
+        // Render the cached shell itself. Checking layout rectangles alone misses
+        // gradients whose endpoints move when an unrelated pane expands.
+        auto renderPlayer = [&](App& app, float scale, bool includeQueue = false,
+                                bool withBitmap = false) {
+            const UiLayout l = currentLayout(app);
+            ComPtr<IWICBitmap> page;
+            CHECK(SUCCEEDED(device.wic->CreateBitmap(
+                static_cast<UINT>(l.windowW * scale), static_cast<UINT>(l.windowH * scale),
+                GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &page)));
+            ComPtr<ID2D1RenderTarget> target;
+            CHECK(SUCCEEDED(device.factory->CreateWicBitmapRenderTarget(page.Get(), &rtProps,
+                                                                        &target)));
+            if (withBitmap) {
+                auto pixels = makeSolidPbgra(64, 64, 0xa0, 0x70, 0x40);
+                auto props = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                CHECK(SUCCEEDED(target->CreateBitmap(D2D1::SizeU(64, 64), pixels.data(),
+                                                     64 * 4, props, &app.coverBackdropBitmap)));
+            }
+            target->BeginDraw();
+            target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
+            paintShellLayer(app, target.Get(), effectivePalette(app));
+            CHECK(SUCCEEDED(target->EndDraw()));
+            app.coverBackdropBitmap.Reset();
+            WICRect crop{0, 0, static_cast<INT>((includeQueue ? l.windowW : l.mainArea.Width) * scale),
+                         static_cast<INT>((includeQueue ? l.windowH : l.mainArea.Height) * scale)};
+            std::vector<UINT32> pixels(static_cast<size_t>(crop.Width) * crop.Height);
+            CHECK(SUCCEEDED(page->CopyPixels(&crop, crop.Width * 4,
+                static_cast<UINT>(pixels.size() * 4), reinterpret_cast<BYTE*>(pixels.data()))));
+            return pixels;
+        };
+        for (auto style : {CoverPresentation::Card, CoverPresentation::FullBleed}) {
+            App shell;
+            shell.coverStyle = style;
+            enum class Backdrop { Theme, Fallback, Bitmap };
+            for (auto mode : {Backdrop::Theme, Backdrop::Fallback, Backdrop::Bitmap}) {
+                shell.coverBackdrop = mode != Backdrop::Theme;
+                const bool withBitmap = mode == Backdrop::Bitmap;
+                for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+                    shell.queueVisible = false;
+                    const auto closed = renderPlayer(shell, scale, false, withBitmap);
+                    shell.queueVisible = true;
+                    for (auto position : {QueuePosition::Side, QueuePosition::Bottom}) {
+                        shell.queuePosition = position;
+                        CHECK(closed == renderPlayer(shell, scale, false, withBitmap));
+                    }
+                }
+            }
+        }
+
+        {
+            App solid;
+            CHECK(!solid.solidBackground && !solid.coverBackdrop);
+            toggleBackground(solid, SettingsHitKind::CoverBackdropToggle);
+            CHECK(solid.coverBackdrop);
+            toggleBackground(solid, SettingsHitKind::SolidBackgroundToggle);
+            CHECK(solid.solidBackground && !solid.coverBackdrop);
+            for (uint32_t variant = 0; variant < kAppIconVariantCount; ++variant) {
+                solid.appIconVariant = variant;
+                for (bool dark : {false, true}) {
+                    solid.theme = ThemeMode::System;
+                    solid.systemDarkTheme = dark;
+                    solid.queueVisible = true;
+                    solid.miniMode = variant % 3 == 2;
+                    solid.queuePosition = variant % 3 ? QueuePosition::Side : QueuePosition::Bottom;
+                    const auto frame = renderPlayer(solid, 1.0f, true);
+                    CHECK(std::all_of(frame.begin(), frame.end(), [dark](UINT32 p) {
+                        return p == (dark ? 0xff1c1c1cu : 0xffffffffu);
+                    }));
+                    CHECK(colorsEqual(effectivePalette(solid).accent,
+                                      paletteForResolved(dark, variant).accent));
+                }
+            }
+            toggleBackground(solid, SettingsHitKind::CoverBackdropToggle);
+            CHECK(!solid.solidBackground && solid.coverBackdrop);
+        }
+
+        // The status, title and external-window action fit together in both languages.
+        {
+            App general;
+            general.settingsTab = SettingsTab::General;
+            CHECK(general.device.initialize());
+            const auto header = buildSettingsLayout(general.settingsTab, 0, kSettingsLogicalWidth);
+            for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+                ComPtr<IWICBitmap> page;
+                CHECK(SUCCEEDED(general.device.wic->CreateBitmap(
+                    static_cast<UINT>(kSettingsLogicalWidth * scale),
+                    static_cast<UINT>(kSettingsLogicalHeight * scale), GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad, &page)));
+                ComPtr<ID2D1RenderTarget> target;
+                CHECK(SUCCEEDED(general.device.factory->CreateWicBitmapRenderTarget(
+                    page.Get(), &rtProps, &target)));
+                for (auto language : {UiLanguage::Chinese, UiLanguage::English}) {
+                    general.language = language;
+                    const bool zh = language == UiLanguage::Chinese;
+                    CHECK(std::wstring(defaultPlayerLabel(general)) ==
+                          (zh ? L"设置默认文件关联" : L"Set default file associations"));
+                    general.associations.reset();
+                    CHECK(associationLabel(general) == (zh ? L"正在检查…" : L"Checking…"));
+                    CHECK(SUCCEEDED(paintSettingsToTarget(general, target.Get(), scale,
+                        kSettingsLogicalWidth, kSettingsLogicalHeight)));
+                    auto& fonts = general.settingsPaintResources;
+                    const auto* ink = fonts.controls.measure(general.device.dwrite.Get(),
+                                                            fonts.option.Get(), defaultPlayerLabel(general));
+                    CHECK(ink && ink->width + 22 + 12 <= header.defaultPlayer.Width);
+                    const auto* title = fonts.controls.measure(general.device.dwrite.Get(),
+                        fonts.title.Get(), zh ? L"常规与窗口" : L"General");
+                    CHECK(title && title->width + 8 < header.associationSummary.X - header.groupBox[0].X);
+                    const auto checkStatus = [&](const wchar_t* expected) {
+                        CHECK(associationLabel(general) == expected);
+                        const auto* label = fonts.controls.measure(general.device.dwrite.Get(),
+                                                                  fonts.option.Get(), expected);
+                        CHECK(label && label->width + 20 + 10 <= header.associationSummary.Width);
+                    };
+                    auto& formats = general.associations.emplace().formats;
+                    checkStatus(zh ? L"无法确认" : L"Unavailable");
+                    formats.fill(AssociationState::Other);
+                    checkStatus(zh ? L"已关联 0 / 24" : L"0 / 24 linked");
+                    std::fill_n(formats.begin(), 12, AssociationState::Current);
+                    checkStatus(zh ? L"已关联 12 / 24" : L"12 / 24 linked");
+                    formats.back() = AssociationState::Unknown;
+                    checkStatus(zh ? L"关联 12 · 未知 1" : L"12 linked, 1 N/A");
+                    general.showAssociationDetails = true;
+                    const auto paintDetails = [&] {
+                        CHECK(SUCCEEDED(paintSettingsToTarget(general, target.Get(), scale,
+                            kSettingsLogicalWidth, kSettingsLogicalHeight)));
+                        const auto box = associationDetailsRect(header, *general.associations);
+                        CHECK(box.Y > header.associationSummary.GetBottom());
+                        CHECK(box.GetBottom() < kSettingsLogicalHeight);
+                        for (auto ext : crystune::defaults::kExtensions) {
+                            const auto* run = fonts.controls.measure(general.device.dwrite.Get(),
+                                                                    fonts.option.Get(), ext);
+                            CHECK(run && run->width + 12 < (box.Width - 28) / 6 - 6);
+                        }
+                    };
+                    paintDetails();
+                    std::fill_n(formats.rbegin(), 11, AssociationState::Unknown);
+                    checkStatus(zh ? L"关联 12 · 未知 11" : L"12 linked, 11 N/A");
+                    paintDetails();
+                    formats.fill(AssociationState::Current);
+                    checkStatus(zh ? L"已全部关联" : L"All 24 linked");
+                    paintDetails();
+                    // Details replace the settings rows, so even switches that
+                    // would sit below the last group must disappear entirely.
+                    const auto readBottom = [&] {
+                        WICRect area{static_cast<INT>((header.updateOnExitToggle.X - 8) * scale),
+                                     static_cast<INT>(header.updateOnExitToggle.Y * scale),
+                                     static_cast<INT>(50 * scale), static_cast<INT>(20 * scale)};
+                        std::vector<UINT32> pixels(area.Width * area.Height);
+                        CHECK(SUCCEEDED(page->CopyPixels(&area, area.Width * 4,
+                            static_cast<UINT>(pixels.size() * 4), reinterpret_cast<BYTE*>(pixels.data()))));
+                        return pixels;
+                    };
+                    const auto before = readBottom();
+                    general.updater.onExit = !general.updater.onExit;
+                    syncSettingsAnimationsImmediate(general);
+                    paintDetails();
+                    CHECK(before == readBottom());
+                    general.showAssociationDetails = false;
+                    CHECK(SUCCEEDED(paintSettingsToTarget(general, target.Get(), scale,
+                        kSettingsLogicalWidth, kSettingsLogicalHeight)));
+                    CHECK(before != readBottom());
+                }
+            }
+        }
+
         // Exercise the actual About cards without creating a window or loading user settings.
         // The bundled copy should fit on one page after a language or display scale change.
         {
             App about;
             CHECK(about.device.initialize());
+            const auto update = aboutUpdateButton(kAboutLogicalWidth);
+            CHECK(update.X > 240 && update.GetRight() <= kAboutLogicalWidth - 24);
+            CHECK(update.Y > 0 && update.GetBottom() < kAboutContentTop);
+            CHECK(!aboutUpdateHit(150, 38) && aboutUpdateHit(update.X + 12, update.Y + 12));
+            CHECK(aboutReleasesHit(kAboutLogicalWidth - 50, kAboutLogicalHeight - 20));
+            CHECK(!aboutReleasesHit(update.X + 12, update.Y + 12));
+            CHECK(about.updater.autoCheck && !about.updater.onExit);
             for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
                 ComPtr<IWICBitmap> page;
                 CHECK(SUCCEEDED(about.device.wic->CreateBitmap(
@@ -816,7 +1094,203 @@ int main() {
         CHECK((wr.bottom - wr.top) == (cr.bottom - cr.top));
         const MARGINS m{0, 0, 0, 1};
         CHECK(SUCCEEDED(DwmExtendFrameIntoClientArea(host, &m)));
-        DestroyWindow(host);
+
+        // Returning from Windows Settings can race a slow previous query. Merge
+        // repeated activations, discard stale answers and never start registration.
+        {
+            using namespace crystune::defaults;
+            App controller;
+            controller.settingsHwnd = host;
+            SetWindowLongPtrW(host, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&controller));
+            settingsWndProc(host, WM_ACTIVATE, WA_ACTIVE, 0);
+            CHECK(!controller.associationQuery.valid());
+            controller.settingsTab = SettingsTab::General;
+            std::promise<AssociationStatus> stale;
+            controller.associationQuery = stale.get_future();
+            settingsWndProc(host, WM_ACTIVATE, WA_INACTIVE, 0);
+            CHECK(!controller.refreshAssociationsAgain);
+            settingsWndProc(host, WM_ACTIVATE, WA_ACTIVE, 0);
+            settingsWndProc(host, WM_ACTIVATE, WA_CLICKACTIVE, 0);
+            CHECK(controller.refreshAssociationsAgain && !controller.associations);
+            stale.set_value({});
+            static std::atomic<int> scans{0};
+            consumeAssociationQuery(controller, [] {
+                ++scans;
+                AssociationStatus fresh;
+                fresh.formats.fill(AssociationState::Current);
+                return fresh;
+            });
+            CHECK(!controller.associations && !controller.refreshAssociationsAgain);
+            CHECK(controller.associationQuery.wait_for(std::chrono::seconds(3)) ==
+                  std::future_status::ready);
+            consumeAssociationQuery(controller);
+            CHECK(scans == 1 && controller.associations && controller.associations->complete());
+            CHECK(!controller.defaultPlayerRequest.valid() && !controller.settingsDirty);
+            const auto openDetails = [&] {
+                applySettingsChoice(controller, {SettingsHitKind::AssociationSummary});
+                CHECK(controller.showAssociationDetails && !controller.defaultPlayerRequest.valid());
+            };
+            openDetails();
+            const auto layout = buildSettingsLayout(SettingsTab::General, 0, kSettingsLogicalWidth);
+            // No click-through to the language switch or an uncovered setting.
+            for (const auto& control : {layout.english, layout.updateOnExitToggle}) {
+                const auto hit = settingsHitTest(layout, control.X + 3, control.Y + 3, true);
+                CHECK(hit.kind == SettingsHitKind::DismissAssociations);
+                applySettingsChoice(controller, hit);
+                CHECK(!controller.showAssociationDetails && !controller.settingsDirty);
+                openDetails();
+            }
+            settingsWndProc(host, WM_KEYDOWN, VK_ESCAPE, 0);
+            CHECK(!controller.showAssociationDetails && controller.settingsHwnd == host);
+            openDetails();
+            settingsWndProc(host, WM_ACTIVATE, WA_INACTIVE, 0);
+            CHECK(!controller.showAssociationDetails);
+            // On reactivation an old "all linked" must not remain visible
+            // while Windows is busy or after an unexpected query failure.
+            std::promise<AssociationStatus> failed;
+            controller.associationQuery = failed.get_future();
+            failed.set_exception(std::make_exception_ptr(std::runtime_error("lookup failed")));
+            consumeAssociationQuery(controller);
+            CHECK(controller.associations && !controller.associations->complete());
+            CHECK(controller.associations->count(AssociationState::Unknown) == std::size(kExtensions));
+            requestAssociationQuery(controller, [] {
+                AssociationStatus status;
+                status.formats.fill(AssociationState::Other);
+                return status;
+            });
+            CHECK(!controller.associations && controller.associationQuery.valid());
+            CHECK(controller.associationQuery.wait_for(std::chrono::seconds(3)) ==
+                  std::future_status::ready);
+            consumeAssociationQuery(controller);
+            CHECK(controller.associations && controller.associations->count(AssociationState::Other) ==
+                  std::size(kExtensions));
+            openDetails();
+            // A late answer must not populate another tab or a closed window.
+            std::promise<AssociationStatus> late;
+            controller.associationQuery = late.get_future();
+            applySettingsChoice(controller, {SettingsHitKind::Tab, static_cast<uint32_t>(SettingsTab::Playback)});
+            late.set_value({});
+            consumeAssociationQuery(controller);
+            CHECK(!controller.showAssociationDetails && !controller.associations &&
+                  !controller.associationQuery.valid());
+            applySettingsChoice(controller, {SettingsHitKind::Tab, static_cast<uint32_t>(SettingsTab::General)});
+            CHECK(controller.associationQuery.valid() && !controller.defaultPlayerRequest.valid());
+            settingsWndProc(host, WM_DESTROY, 0, 0);
+            CHECK(controller.associationQuery.wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+            consumeAssociationQuery(controller);
+            CHECK(!controller.associations && !controller.associationQuery.valid());
+            SetWindowLongPtrW(host, GWLP_USERDATA, 0);
+        }
+
+        // A second click cannot launch a second request. Closing Settings before
+        // registration completes must suppress any delayed navigation.
+        {
+            App controller;
+            controller.settingsHwnd = host;
+            controller.settingsTab = SettingsTab::General;
+            SetWindowLongPtrW(host, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&controller));
+            static std::atomic<int> registrations{0};
+            const auto prepare = [](bool) {
+                ++registrations;
+                return true;
+            };
+            requestDefaultPlayer(controller, prepare);
+            requestDefaultPlayer(controller, prepare);
+            CHECK(controller.defaultPlayerRequest.valid() && controller.showDefaultPlayerSettings);
+            CHECK(controller.defaultPlayerRequest.wait_for(std::chrono::seconds(3)) ==
+                  std::future_status::ready);
+            CHECK(registrations == 1);
+            settingsWndProc(host, WM_DESTROY, 0, 0);
+            CHECK(!controller.showDefaultPlayerSettings && !controller.settingsHwnd);
+            consumeDefaultPlayerRequest(controller);
+            CHECK(!controller.defaultPlayerRequest.valid());
+            SetWindowLongPtrW(host, GWLP_USERDATA, 0);
+        }
+
+        // Route native clicks through About and WM_CLOSE without networking,
+        // changing the user's tray, or installing a package. ShadowHost does
+        // not run the real WM_DESTROY handler, so no settings are persisted.
+        {
+            using namespace crystune::update;
+            App controller;
+            controller.hwnd = host;
+            controller.trayIconAdded = true;
+            controller.closeToTray = true;
+            controller.updater = Updater(
+                [](bool previews, std::stop_token) -> std::optional<Release> {
+                    return Release{"1.1.0", {}, 1, previews};
+                },
+                [](const Release&, std::stop_token) -> std::string { return "verified"; });
+            controller.updater.setAutoCheck(false, 0);
+            SetWindowLongPtrW(host, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&controller));
+            const float scale = crystune::ui::scaleForDpi(GetDpiForWindow(host));
+            const auto button = aboutUpdateButton(kAboutLogicalWidth);
+            const LPARAM click = MAKELPARAM(static_cast<int>((button.X + 10) * scale),
+                                            static_cast<int>((button.Y + 10) * scale));
+            auto awaitPhase = [&](Phase expectedPhase) {
+                for (int i = 0; i < 200 && controller.updater.phase() != expectedPhase; ++i) {
+                    Sleep(5);
+                    wndProc(host, WM_TIMER, kUpdateTimer, 0);
+                }
+                CHECK(controller.updater.phase() == expectedPhase);
+            };
+            // A notification from a background check never gives the
+            // update action keyboard focus, even for a stable release.
+            controller.updater.setAutoCheck(true, GetTickCount64());
+            awaitPhase(Phase::Available);
+            CHECK(!controller.updater.preview());
+            aboutWndProc(host, WM_KEYDOWN, VK_SPACE, 0);
+            aboutWndProc(host, WM_KEYDOWN, VK_RETURN, 0);
+            CHECK(!controller.updater.busy() && !controller.forceQuit);
+            CHECK(controller.updater.phase() == Phase::Available);
+            controller.updater.setAutoCheck(false, GetTickCount64());
+            aboutWndProc(host, WM_LBUTTONDOWN, 0, click);
+            awaitPhase(Phase::Available);
+            CHECK(controller.updater.preview() && !controller.forceQuit);
+            CHECK(aboutUpdateLabel(controller).detail.find(L"1.1.0") != std::wstring::npos);
+            // The same key normally pauses music. Entering About or checking
+            // with the mouse must never arm an install on the next keypress.
+            for (const auto key : {VK_SPACE, VK_RETURN}) {
+                aboutWndProc(host, WM_KEYDOWN, key, 0);
+                CHECK(!controller.updater.busy() && !controller.forceQuit);
+                CHECK(controller.updater.phase() == Phase::Available);
+            }
+            aboutWndProc(host, WM_KEYDOWN, VK_TAB, 0);
+            CHECK(controller.aboutFocus != AboutFocus::None);
+            aboutWndProc(host, WM_KILLFOCUS, 0, 0);
+            aboutWndProc(host, WM_KEYDOWN, VK_RETURN, 0);
+            CHECK(!controller.updater.busy());
+            aboutWndProc(host, WM_LBUTTONDOWN, 0, click);
+            awaitPhase(Phase::Ready);
+            CHECK(controller.updater.restartRequested() && controller.forceQuit);
+            MSG quit{};
+            CHECK(PeekMessageW(&quit, host, WM_CLOSE, WM_CLOSE, PM_REMOVE));
+            controller.updater.cancelRestart();
+            controller.forceQuit = false;
+            controller.updater.setOnExit(true, GetTickCount64());
+            awaitPhase(Phase::Ready);
+            CHECK(controller.updater.shouldInstall() && !controller.updater.restartRequested());
+            // Explicit keyboard navigation can still activate the ready button.
+            aboutWndProc(host, WM_KEYDOWN, VK_TAB, 0);
+            if (controller.aboutFocus == AboutFocus::Releases)
+                aboutWndProc(host, WM_KEYDOWN, VK_TAB, 0);
+            CHECK(controller.aboutFocus == AboutFocus::Update);
+            aboutWndProc(host, WM_KEYDOWN, VK_RETURN, 1LL << 30);
+            CHECK(!controller.forceQuit);
+            aboutWndProc(host, WM_KEYDOWN, VK_RETURN, 0);
+            CHECK(controller.forceQuit && controller.updater.restartRequested());
+            CHECK(PeekMessageW(&quit, host, WM_CLOSE, WM_CLOSE, PM_REMOVE));
+            controller.updater.cancelRestart();
+            controller.forceQuit = false;
+            wndProc(host, WM_CLOSE, 0, 0);
+            CHECK(IsWindow(host) && !controller.confirmedExit);
+            controller.closeToTray = false;
+            wndProc(host, WM_CLOSE, 0, 0);
+            CHECK(!IsWindow(host) && controller.confirmedExit);
+            controller.hwnd = nullptr;
+            controller.trayIconAdded = false;
+        }
         UnregisterClassW(clsName, wc.hInstance);
     }
 
@@ -1384,6 +1858,18 @@ int main() {
         HWND w2 = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 240, 180, nullptr, nullptr,
                                   GetModuleHandleW(nullptr), nullptr);
         CHECK(w1 != nullptr && w2 != nullptr);
+        // An initialized HWND or a zero-sized paint cannot acknowledge a
+        // restart. The first complete Direct2D frame can.
+        {
+            App window;
+            CHECK(window.device.initialize());
+            window.hwnd = w1;
+            paint(window, RECT{});
+            CHECK(!window.firstFramePresented);
+            paint(window, RECT{0, 0, 320, 240});
+            CHECK(window.firstFramePresented && window.device.sceneValid);
+            window.hwnd = nullptr;
+        }
         CHECK(dev.ensureSettings(w1, 320, 240));
         CHECK(dev.ensureAbout(w2, 240, 180));
         CHECK(dev.settingsRt.Get() != nullptr && dev.aboutRt.Get() != nullptr);

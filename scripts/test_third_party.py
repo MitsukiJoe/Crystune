@@ -57,6 +57,16 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaises((OSError, ValueError)):
                 notices.render([missing])
 
+    def test_update_reader_notices_require_the_reviewed_text(self):
+        for (name, terms), (_, filename, _) in notices.UPDATE_LICENSES.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                package = next(p for p in self.packages if p["name"] == name)
+                self.assertEqual(package["license"], terms)
+                altered = dict(package, manifest_path=str(Path(directory) / "Cargo.toml"))
+                (Path(directory) / filename).write_text("unreviewed", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    notices.render([altered])
+
     def test_stale_or_missing_credit_is_rejected(self):
         changed = copy.deepcopy(self.packages)
         next(p for p in changed if p["name"] == "extended")["version"] = "99.0.0"

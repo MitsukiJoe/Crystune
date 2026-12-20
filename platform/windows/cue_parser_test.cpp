@@ -45,6 +45,69 @@ int testCuePlayback() {
     }
     const auto wav = audio_test::makeSilentWav(5);
     {
+        // Only the final click is opened. Keep a matching preparation
+        // through the posted flush, and retire it on a different click.
+        App app;
+        app.hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 320,
+                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        CHECK(app.hwnd);
+        app.player.setVolume(0);
+        app.playlist = {{L"unopened.wav"}, {wav.wstring()}};
+        app.order.reset(2);
+        app.prepared = std::make_unique<PrefetchResult>();
+        app.prepared->path = wav.wstring();
+        CHECK(WasapiPlayer::prepareWarmOpen(utf8(wav.wstring()), 0, 500, app.prepared->warm));
+        app.prepared->warm.metadata.title = "Preloaded click";
+        playQueueIndex(app, 1);
+        CHECK(app.playFlushPosted && app.prepared && app.prepared->warm.usable());
+        CHECK(app.player.state() == WasapiPlayer::State::Stopped);
+        flushPendingPlay(app);
+        for (int i = 0; i < 500 && app.player.state() == WasapiPlayer::State::Starting; ++i) Sleep(5);
+        CHECK(app.player.metadata().title == "Preloaded click");
+        CHECK(!app.prepared && !app.playFlushPosted);
+        stopPlayback(app);
+        app.prepared = std::make_unique<PrefetchResult>();
+        app.prepared->path = wav.wstring();
+        playQueueIndex(app, 1);
+        playQueueIndex(app, 0);
+        CHECK(app.playFlushPosted && !app.prepared);
+        DestroyWindow(app.hwnd);
+        app.hwnd = nullptr;
+    }
+    {
+        // Exercise the actual prefetch producer and playlist consumer. Once
+        // armed, the next song must play even if the UI stops pumping timers.
+        const auto first = audio_test::makeSilentWav(1);
+        App app;
+        app.player.setVolume(0);
+        app.playlist = {{first.wstring()}, {wav.wstring()}};
+        app.order.reset(2);
+        beginColdOrWarmPlay(app, currentItem(app));
+        // Keep a matching cover request pending until *after* transition.
+        const auto pending = app.nextCover;
+        const auto art = pending->begin({wav.wstring(), {}, coverDecodeMaxPx(app)});
+        CHECK(art);
+        const auto limit = GetTickCount64() + 4000;
+        while (GetTickCount64() < limit && app.player.positionMs() < 700 &&
+               app.player.state() != WasapiPlayer::State::Error) {
+            tickPrefetch(app);
+            Sleep(10);
+        }
+        while (GetTickCount64() < limit && !app.player.transitionId() &&
+               app.player.state() == WasapiPlayer::State::Playing) Sleep(5);
+        CHECK(app.player.transitionId() && app.player.durationMs() == 5000);
+        CHECK(app.order.current() == 0);
+        refreshMetadata(app);
+        CHECK(app.order.current() == 1 && app.openPlaybackPath == wav.wstring());
+        CHECK(app.selectedQueueIndex == 1 && !app.handledEnd);
+        CHECK(pending == app.coverLoads && pending->publish(art->generation, {}));
+        CHECK(app.coverTarget && pending->matches(*app.coverTarget));
+        refreshMetadata(app);
+        CHECK(app.order.current() == 1);
+        stopPlayback(app);
+        std::filesystem::remove(first);
+    }
+    {
         App app;
         app.hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 320,
                                    nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -59,11 +122,14 @@ int testCuePlayback() {
         // the real WASAPI worker publish its final metadata revision.
         PrefetchResult warm;
         warm.path = wav.wstring();
-        warm.maxDisplayPx = coverDecodeMaxPx(app);
         CHECK(WasapiPlayer::prepareWarmOpen(utf8(warm.path), 0, 200, warm.warm));
         warm.warm.metadata.artwork = std::make_shared<const std::vector<uint8_t>>(512, 1);
-        warm.coverBuffers.coverW = warm.coverBuffers.coverH = 1;
-        warm.coverBuffers.coverPixels.assign(4, 255);
+        const auto art = app.nextCover->begin({warm.path, warm.warm.metadata.artwork,
+                                               coverDecodeMaxPx(app)});
+        CoverLoadResult ready;
+        ready.buffers.coverW = ready.buffers.coverH = 1;
+        ready.buffers.coverPixels.assign(4, 255);
+        CHECK(art && app.nextCover->publish(art->generation, std::move(ready)));
         const auto token = app.prefetch->begin(PrefetchTarget{});
         CHECK(token && app.prefetch->publish(token->generation, std::move(warm)));
         playCurrent(app);
@@ -79,6 +145,17 @@ int testCuePlayback() {
         CHECK(app.coverTarget && !app.coverLoads->matches(*app.coverTarget));
         app.lastState = app.player.state();
         const auto revision = app.player.metadataRevision();
+        // A late UI tick must not rewind the samples already played in
+        // the next contiguous chapter, even with next-file prefetch off.
+        CHECK(app.player.seek(2250));
+        for (int i = 0; i < 500 && app.player.seekPending(); ++i) Sleep(5);
+        CHECK(!app.player.seekPending() && app.player.positionMs() >= 2250);
+        app.settingsDirty = app.playlistDirty = false;
+        wndProc(app.hwnd, WM_TIMER, kUiTimer, 0);
+        CHECK(app.order.current() == 1 && app.selectedQueueIndex == 1);
+        CHECK(!app.player.seekPending() && app.player.positionMs() >= 2250);
+        CHECK(app.player.metadataRevision() == revision && trackArtist(app) == L"Guest");
+        playQueueIndex(app, 0);
         playQueueIndex(app, 1);
         CHECK(app.player.metadataRevision() == revision && app.cueDisplayDirty);
         CHECK(trackArtist(app) == L"Guest");

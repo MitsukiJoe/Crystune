@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "CrystuneVersion.h"
 
 1 ICON "assets\\crystune.ico"
 2 ICON "assets\\crystune-variant-b.ico"
@@ -8,8 +9,8 @@
 6 ICON "assets\\crystune-variant-f.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION CRYSTUNE_VERSION_PARTS
+ PRODUCTVERSION CRYSTUNE_VERSION_PARTS
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -26,11 +27,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Crystune Contributors\0"
             VALUE "FileDescription", "Crystune\0"
-            VALUE "FileVersion", "0.1.0\0"
+            VALUE "FileVersion", CRYSTUNE_VERSION_TEXT "\0"
             VALUE "InternalName", "crystune\0"
             VALUE "OriginalFilename", "crystune.exe\0"
             VALUE "ProductName", "Crystune\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", CRYSTUNE_VERSION_TEXT "\0"
         END
     END
     BLOCK "VarFileInfo"

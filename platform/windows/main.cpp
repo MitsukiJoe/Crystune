@@ -36,10 +36,13 @@
 
 #include "AppSettings.h"
 #include "AtomicFile.h"
+#include "CrystuneVersion.h"
+#include "DefaultPlayer.h"
 #include "PlaybackOrder.h"
 #include "UiAsync.h"
 #include "UiMetrics.h"
 #include "UiPaint.h"
+#include "Updater.h"
 #include "WasapiPlayer.h"
 
 #pragma comment(lib, "dwmapi.lib")
@@ -59,6 +62,7 @@ constexpr int kUiTimerMs = 33;
 constexpr UINT_PTR kAnimTimer = 2;
 constexpr int kAnimTimerMs = 16;
 constexpr UINT_PTR kSettingsAnimTimer = 3;
+constexpr UINT_PTR kUpdateTimer = 4;
 constexpr int kSettingsAnimTimerMs = 16;
 constexpr float kAnimDurationMs = 300.0f;
 constexpr UINT kSmtcButtonMessage = WM_APP + 1;
@@ -145,6 +149,9 @@ constexpr wchar_t kGlyphPalette[] = L"\uE790";
 constexpr wchar_t kGlyphGeneral[] = L"\uE71D";
 constexpr wchar_t kGlyphKeyboard[] = L"\uE765";
 constexpr wchar_t kGlyphReset[] = L"\uE7A7";
+constexpr wchar_t kGlyphOpenInNewWindow[] = L"\uE8A7";
+constexpr wchar_t kGlyphExpand[] = L"\uE70D";
+constexpr wchar_t kGlyphCollapse[] = L"\uE70E";
 
 enum class RepeatMode : uint32_t { Off, All, One };
 enum class UiLanguage : uint32_t { Chinese, English };
@@ -365,11 +372,17 @@ enum class SettingsTab : uint32_t {
 };
 constexpr uint32_t kSettingsTabCount = 4;
 
+enum class AboutFocus { None, Update, Releases };
+
 enum class SettingsHitKind {
     None,
     Close,
     Tab,
     ResetHotkeys,
+    DefaultPlayer,
+    AssociationSummary,
+    DismissAssociations,
+    SolidBackgroundToggle,
     CoverBackdropToggle,
     Cream,
     Dark,
@@ -397,6 +410,8 @@ enum class SettingsHitKind {
     CloseToTrayOff,
     SingleInstanceToggle,
     EdgeSnapToggle,
+    AutoCheckToggle,
+    UpdateOnExitToggle,
     AppIcon,
     Hotkey
 };
@@ -706,11 +721,14 @@ struct SettingsLayout {
     RectF navTab[kSettingsTabCount]{};
     RectF close{};
     RectF resetHotkeys{};
+    RectF defaultPlayer{};
+    RectF associationSummary{};
 
     RectF groupBox[3]{};
     float groupLabelY[3]{};
     uint32_t groupCount = 0;
 
+    RectF solidBackgroundToggle{};
     RectF coverBackdropToggle{};
     RectF themeTrough{};
     RectF cream{};
@@ -751,6 +769,8 @@ struct SettingsLayout {
     RectF closeToTrayOff{};
     RectF singleInstanceToggle{};
     RectF edgeSnapToggle{};
+    RectF autoCheckToggle{};
+    RectF updateOnExitToggle{};
 
     float hotkeyHintY = 0.0f;
     RectF hotkeyPrimary[static_cast<size_t>(crystune::settings::HotkeyAction::Count)]{};
@@ -859,9 +879,8 @@ struct PrefetchTarget {
 struct PrefetchResult {
     std::wstring path;
     uint64_t startMs = 0;
-    crystune::paint::DecodedCoverBuffers coverBuffers;
-    uint32_t maxDisplayPx = 0;
-    bool coverRightAlign = false;
+    size_t index = SIZE_MAX;
+    uint64_t handoff = 0;
     WasapiPlayer::WarmOpen warm;
 };
 
@@ -898,6 +917,8 @@ using PrefetchCache = crystune::ui::AsyncResult<PrefetchTarget, PrefetchResult>;
 using CoverMailbox = crystune::ui::AsyncResult<CoverTarget, CoverLoadResult>;
 using PlaylistMailbox = crystune::ui::AsyncResult<uint64_t, PlaylistLoadResult>;
 using RecentPlaylistMailbox = crystune::ui::AsyncResult<uint64_t, RecentPlaylistResult>;
+using crystune::defaults::AssociationState;
+using crystune::defaults::AssociationStatus;
 
 struct WorkerComApartment {
     HRESULT status = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1295,17 +1316,22 @@ struct SettingsAnimState {
     AnimChannel tabHover[kSettingsTabCount];
     AnimChannel closeHover;
     AnimChannel resetHover;
+    AnimChannel defaultPlayerHover;
+    AnimChannel associationHover;
     AnimChannel seekMinusHover;
     AnimChannel seekPlusHover;
     AnimChannel swatchSelected[kAppIconVariantCount];
     AnimChannel swatchHover[kAppIconVariantCount];
     AnimChannel themeDisabled;
+    SettingsToggleAnim solidBackground;
     SettingsToggleAnim coverBackdrop;
     SettingsToggleAnim numberKeySeek;
     SettingsToggleAnim prefetchNext;
     SettingsToggleAnim cueAsPlaylist;
     SettingsToggleAnim singleInstance;
     SettingsToggleAnim edgeSnap;
+    SettingsToggleAnim autoCheck;
+    SettingsToggleAnim updateOnExit;
     SettingsSegmentGroupAnim theme;
     SettingsSegmentGroupAnim coverStyle;
     SettingsSegmentGroupAnim queuePos;
@@ -1366,12 +1392,19 @@ struct App {
     std::future<bool> playlistSave;
     bool playlistSaveFailed = false;
     std::future<bool> playlistExport;
+    std::future<bool> defaultPlayerRequest;
+    bool showDefaultPlayerSettings = false;
+    std::future<AssociationStatus> associationQuery;
+    std::optional<AssociationStatus> associations;
+    bool refreshAssociationsAgain = false;
+    bool showAssociationDetails = false;
     bool settingsDirty = false;
     uint64_t lastQueueAutoScrollTick = 0;
     bool startupCentered = true;
     UiLanguage language = UiLanguage::Chinese;
     ThemeMode theme = ThemeMode::System;
     bool systemDarkTheme = false;
+    bool solidBackground = false;
     bool coverBackdrop = false;
     CoverPresentation coverStyle = CoverPresentation::Card;
     QueuePosition queuePosition = QueuePosition::Bottom;
@@ -1388,6 +1421,10 @@ struct App {
     bool closeToTray = true;
     bool singleInstance = true;
     bool edgeSnap = true;
+    crystune::update::Updater updater;
+    bool confirmedExit = false;
+    bool updateHover = false;
+    AboutFocus aboutFocus = AboutFocus::None;
     bool numberKeySeek = true;
     bool prefetchNextTrack = true;
     bool cueAsPlaylist = false;
@@ -1401,6 +1438,7 @@ struct App {
     std::vector<ChapterSegment> chapterUiCache;
     bool forceQuit = false;
     bool shuttingDown = false;
+    bool firstFramePresented = false;
     bool trayIconAdded = false;
     HANDLE singleInstanceMutex = nullptr;
     crystune::settings::HotkeySlots hotkeys[static_cast<size_t>(
@@ -1462,9 +1500,11 @@ struct App {
     CoverLoadResult folderCover;
     std::optional<CoverTarget> coverTarget;
     std::shared_ptr<CoverMailbox> coverLoads = std::make_shared<CoverMailbox>();
+    std::shared_ptr<CoverMailbox> nextCover = std::make_shared<CoverMailbox>();
     crystune::paint::BitmapCropAlign coverCropAlign =
         crystune::paint::BitmapCropAlign::Center;
     std::shared_ptr<PrefetchCache> prefetch = std::make_shared<PrefetchCache>();
+    std::unique_ptr<PrefetchResult> prepared;
     crystune::paint::Repaint pendingRepaint =
         crystune::paint::Repaint::Shell | crystune::paint::Repaint::Scene |
         crystune::paint::Repaint::Progress;
@@ -1497,7 +1537,9 @@ struct App {
 
     void closeBackgroundLoads() {
         shuttingDown = true;
+        crystune::ui::discardInBackground(std::move(prepared));
         crystune::ui::discardInBackground(prefetch->close());
+        nextCover->close();
         coverLoads->close();
         playlistLoads->close();
         pendingAppends.clear();
@@ -1514,6 +1556,8 @@ UiLayout currentLayout(const App& app) {
 
 void invalidateUi(App& app, crystune::paint::Repaint layers, bool immediate = false);
 void requestMediaChromeSync(App& app);
+void ensureCurrentVisible(App& app);
+void syncHandoff(App& app);
 
 bool ensureUiFonts(App& app, crystune::paint::TextFormats& formats, float scale) {
     const bool chinese = app.language == UiLanguage::Chinese;
@@ -1541,8 +1585,14 @@ const wchar_t* tr(const App& app, const wchar_t* chinese, const wchar_t* english
 
 UiPalette effectivePalette(const App& app) {
     if (!app.coverBackdrop) {
-        return paletteForResolved(resolveThemeIsDark(app.theme, app.systemDarkTheme),
-                                  app.appIconVariant);
+        UiPalette p = paletteForResolved(resolveThemeIsDark(app.theme, app.systemDarkTheme),
+                                         app.appIconVariant);
+        // Neutral surfaces keep the selected theme's buttons, text and icon.
+        if (app.solidBackground) {
+            p.shellTop = p.shellBottom = p.canvasTop = p.canvasBottom =
+                p.dark ? Color(255, 28, 28, 28) : Color(255, 255, 255, 255);
+        }
+        return p;
     }
     const bool useLight = app.coverBackdropBitmap && app.coverBackdropLight;
     if (useLight) {
@@ -1638,7 +1688,8 @@ void loadSettings(App& app) {
     app.theme = theme <= static_cast<DWORD>(ThemeMode::System)
         ? static_cast<ThemeMode>(theme)
         : ThemeMode::System;
-    app.coverBackdrop = readDword(L"CoverBackdrop", 0) != 0;
+    app.solidBackground = readDword(L"SolidBackground", 0) != 0;
+    app.coverBackdrop = !app.solidBackground && readDword(L"CoverBackdrop", 0) != 0;
     const DWORD coverStyle =
         readDword(L"CoverStyle", static_cast<DWORD>(CoverPresentation::Card));
     app.coverStyle = coverStyle <= static_cast<DWORD>(CoverPresentation::FullBleed)
@@ -1668,6 +1719,8 @@ void loadSettings(App& app) {
     app.closeToTray = readDword(L"CloseToTray", 1) != 0;
     app.singleInstance = readDword(L"SingleInstance", 1) != 0;
     app.edgeSnap = readDword(L"EdgeSnap", 1) != 0;
+    app.updater.autoCheck = readDword(L"AutoCheckUpdates", 1) != 0;
+    app.updater.onExit = app.updater.autoCheck && readDword(L"UpdateOnExit", 0) != 0;
     app.numberKeySeek = readDword(L"NumberKeySeek", 1) != 0;
     app.prefetchNextTrack = readDword(L"PrefetchNextTrack", 1) != 0;
     app.cueAsPlaylist = readDword(L"CueAsPlaylist", 0) != 0;
@@ -1739,6 +1792,7 @@ void saveSettings(const App& app) {
     const DWORD startupCentered = app.startupCentered ? 1 : 0;
     const DWORD language = static_cast<DWORD>(app.language);
     const DWORD theme = static_cast<DWORD>(app.theme);
+    const DWORD solidBackground = app.solidBackground ? 1 : 0;
     const DWORD coverBackdrop = app.coverBackdrop ? 1 : 0;
     const DWORD coverStyle = static_cast<DWORD>(app.coverStyle);
     const DWORD queuePosition = static_cast<DWORD>(app.queuePosition);
@@ -1751,6 +1805,8 @@ void saveSettings(const App& app) {
     const DWORD closeToTray = app.closeToTray ? 1 : 0;
     const DWORD singleInstance = app.singleInstance ? 1 : 0;
     const DWORD edgeSnap = app.edgeSnap ? 1 : 0;
+    const DWORD autoCheck = app.updater.autoCheck ? 1 : 0;
+    const DWORD updateOnExit = app.updater.onExit ? 1 : 0;
     const DWORD numberKeySeek = app.numberKeySeek ? 1 : 0;
     const DWORD prefetchNextTrack = app.prefetchNextTrack ? 1 : 0;
     const DWORD cueAsPlaylist = app.cueAsPlaylist ? 1 : 0;
@@ -1769,6 +1825,8 @@ void saveSettings(const App& app) {
                    reinterpret_cast<const BYTE*>(&language), sizeof(language));
     RegSetValueExW(key, L"Theme", 0, REG_DWORD,
                    reinterpret_cast<const BYTE*>(&theme), sizeof(theme));
+    RegSetValueExW(key, L"SolidBackground", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&solidBackground), sizeof(solidBackground));
     RegSetValueExW(key, L"CoverBackdrop", 0, REG_DWORD,
                    reinterpret_cast<const BYTE*>(&coverBackdrop), sizeof(coverBackdrop));
     RegSetValueExW(key, L"CoverStyle", 0, REG_DWORD,
@@ -1796,6 +1854,10 @@ void saveSettings(const App& app) {
                    reinterpret_cast<const BYTE*>(&singleInstance), sizeof(singleInstance));
     RegSetValueExW(key, L"EdgeSnap", 0, REG_DWORD,
                    reinterpret_cast<const BYTE*>(&edgeSnap), sizeof(edgeSnap));
+    RegSetValueExW(key, L"AutoCheckUpdates", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&autoCheck), sizeof(autoCheck));
+    RegSetValueExW(key, L"UpdateOnExit", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&updateOnExit), sizeof(updateOnExit));
     RegSetValueExW(key, L"NumberKeySeek", 0, REG_DWORD,
                    reinterpret_cast<const BYTE*>(&numberKeySeek), sizeof(numberKeySeek));
     RegSetValueExW(key, L"PrefetchNextTrack", 0, REG_DWORD,
@@ -2885,10 +2947,16 @@ std::wstring lower(std::wstring text) {
 }
 
 bool refreshMetadata(App& app) {
+    const auto transition = app.player.transitionId();
+    syncHandoff(app);
     const uint64_t revision = app.player.metadataRevision();
     if (revision == app.lastMetadataRevision) return false;
+    auto tags = app.player.metadata();
+    // The audio thread can switch tracks during this tick. Never attach
+    // the previous artist to a new playlist item, or the reverse.
+    if (app.player.transitionId() != transition) return false;
     app.lastMetadataRevision = revision;
-    app.metadata = app.player.metadata();
+    app.metadata = std::move(tags);
     if (!app.playlist.empty() && app.player.sampleRate() > 0 && !app.openPlaybackPath.empty()) {
         auto& item = app.playlist[app.order.current()];
         if (item.path == app.openPlaybackPath && item.artist.empty() &&
@@ -3010,6 +3078,61 @@ bool sameCover(const App& app, const std::wstring& path, uint32_t maxDisplayPx) 
            app.coverTarget->maxDisplayPx == maxDisplayPx;
 }
 
+void loadCover(const std::shared_ptr<CoverMailbox>& mailbox, const CoverTarget& target) {
+    crystune::ui::startAsyncOnce(mailbox, target,
+        [mailbox, path = target.path, embedded = target.embedded,
+         maxDisplayPx = target.maxDisplayPx](uint64_t generation) {
+            const WorkerComApartment apartment;
+            CoverLoadResult result;
+            if (embedded && mailbox->current(generation)) {
+                result.buffers = crystune::paint::decodeCoverBuffersFromMemory(
+                    embedded->data(), embedded->size(), maxDisplayPx);
+            }
+            if (!result.buffers.valid() && !path.empty() && mailbox->current(generation)) {
+                const auto candidate = findFolderCover(path);
+                if (candidate && mailbox->current(generation)) {
+                    const auto bytes = readFileBytesLimited(candidate->path, 8 * 1024 * 1024);
+                    if (!bytes.empty() && mailbox->current(generation)) {
+                        result.buffers = crystune::paint::decodeCoverBuffersFromMemory(
+                            bytes.data(), bytes.size(), maxDisplayPx);
+                        result.rightAlign = candidate->rightAlign;
+                    }
+                }
+            }
+            return result;
+        });
+}
+
+// A folder scan or image decode can still be running at the boundary.
+// Transfer that job to the active track without holding up the decoder.
+void adoptCover(App& app, const std::wstring& path, const WasapiPlayer::Artwork& artwork) {
+    app.coverLoads->invalidate();
+    app.coverTarget.reset();
+    app.folderCoverReady = false;
+    app.folderCover = {};
+    app.coverStale = true;
+    CoverTarget target{path, artwork, coverDecodeMaxPx(app)};
+    if (!app.nextCover->matches(target)) {
+        app.nextCover->invalidate();
+        return;
+    }
+    app.coverLoads.swap(app.nextCover);
+    app.coverTarget = std::move(target);
+    if (auto result = app.coverLoads->take()) {
+        app.coverLoads->invalidate();
+        app.folderCoverReady = true;
+        const auto align = result->rightAlign ? crystune::paint::BitmapCropAlign::RightCenter
+                                              : crystune::paint::BitmapCropAlign::Center;
+        const float scale = app.dpiScale > 0.1f ? app.dpiScale : 1.0f;
+        if (app.device.hwndRt && applyCoverBuffers(app, result->buffers, align, scale)) {
+            notifyCoverVisualChanged(app);
+        } else {
+            app.folderCover = std::move(*result);
+            app.coverBitmap.Reset();
+        }
+    }
+}
+
 void ensureCoverBitmap(App& app) {
     if (!app.coverStale || !app.device.hwndRt) return;
 
@@ -3017,9 +3140,8 @@ void ensureCoverBitmap(App& app) {
     const uint32_t maxDisplayPx = coverDecodeMaxPx(app);
     // start() clears metadata before open finishes — keep showing the previous cover.
     const auto state = app.player.state();
-    if ((state == WasapiPlayer::State::Starting || state == WasapiPlayer::State::Paused ||
-         state == WasapiPlayer::State::Error) &&
-        app.player.sampleRate() == 0) {
+    if (state == WasapiPlayer::State::Starting ||
+        (!app.player.sampleRate() && state != WasapiPlayer::State::Stopped)) {
         return;
     }
 
@@ -3041,30 +3163,7 @@ void ensureCoverBitmap(App& app) {
         app.folderCoverReady = true;
     }
     if ((!target.path.empty() || target.embedded) && !app.folderCoverReady) {
-        const auto mailbox = app.coverLoads;
-        if (mailbox->matches(target)) return;
-        crystune::ui::startAsyncOnce(mailbox, target,
-            [mailbox, path = target.path, embedded = target.embedded,
-             maxDisplayPx](uint64_t generation) {
-                const WorkerComApartment apartment;
-                CoverLoadResult result;
-                if (embedded && mailbox->current(generation)) {
-                    result.buffers = crystune::paint::decodeCoverBuffersFromMemory(
-                        embedded->data(), embedded->size(), maxDisplayPx);
-                }
-                if (!result.buffers.valid() && !path.empty() && mailbox->current(generation)) {
-                    const auto candidate = findFolderCover(path);
-                    if (candidate && mailbox->current(generation)) {
-                        const auto bytes = readFileBytesLimited(candidate->path, 8 * 1024 * 1024);
-                        if (!bytes.empty() && mailbox->current(generation)) {
-                            result.buffers = crystune::paint::decodeCoverBuffersFromMemory(
-                                bytes.data(), bytes.size(), maxDisplayPx);
-                            result.rightAlign = candidate->rightAlign;
-                        }
-                    }
-                }
-                return result;
-            });
+        if (!app.coverLoads->matches(target)) loadCover(app.coverLoads, target);
         return;
     }
     const auto align = app.folderCover.rightAlign
@@ -3087,7 +3186,40 @@ void ensureCoverBitmap(App& app) {
     notifyCoverVisualChanged(app);
 }
 
+// The output worker owns the playback boundary. The UI only adopts a
+// committed successor once, without opening it or advancing the order twice.
+void syncHandoff(App& app) {
+    if (!app.prepared || !app.prepared->handoff ||
+        app.player.transitionId() != app.prepared->handoff) return;
+    auto result = std::move(app.prepared);
+    crystune::ui::discardInBackground(app.prefetch->invalidate());
+    if (result->index >= app.playlist.size() ||
+        app.playlist[result->index].path != result->path || !app.order.select(result->index)) return;
+    app.selectedQueueIndex = static_cast<int>(result->index);
+    app.openPlaybackPath = result->path;
+    app.handledEnd = false;
+    app.handledOpenError = false;
+    app.failedTracks = 0;
+    app.nextDeviceRetryTick = 0;
+    app.cueDisplayDirty = true;
+    adoptCover(app, result->path, app.player.metadata().artwork);
+    ensureCurrentVisible(app);
+    markSettingsDirty(app);
+}
+
+// Serialize a queue edit with the worker's final handoff. If audio has
+// already crossed the boundary, edit the queue relative to the new track.
+void withdrawHandoff(App& app) {
+    if (!app.prepared || !app.prepared->handoff) return;
+    const auto id = app.player.withdrawNext(app.prepared->warm);
+    if (id == app.prepared->handoff) syncHandoff(app);
+    else app.prepared->handoff = 0;
+}
+
 void invalidatePrefetch(App& app) {
+    withdrawHandoff(app);
+    app.nextCover->invalidate();
+    crystune::ui::discardInBackground(std::move(app.prepared));
     crystune::ui::discardInBackground(app.prefetch->invalidate());
 }
 
@@ -3104,7 +3236,34 @@ void stopPlayback(App& app) {
     clearOpenPlayback(app);
 }
 
-// CUE-as-playlist is a queue presentation: same audio file switches are seeks, not reopen.
+// The decoder is already playing the next contiguous CUE range when a UI
+// tick observes its boundary. Re-seeking would replay the elapsed samples.
+// Catch up over short ranges without touching the device or the cover.
+void advanceContiguousCue(App& app) {
+    if (app.playlist.empty() || app.repeat == RepeatMode::One || app.playFlushPosted ||
+        app.handledEnd || app.player.seekPending()) return;
+    const auto position = app.player.positionMs();
+    size_t index = 0;
+    bool changed = false;
+    while (app.order.peekNext(index, app.repeat == RepeatMode::All)) {
+        const auto& current = currentItem(app);
+        const auto& next = app.playlist[index];
+        if (!current.cue || !next.cue || current.path != app.openPlaybackPath ||
+            current.path != next.path || current.endMs <= current.startMs ||
+            current.endMs != next.startMs || position < current.endMs) break;
+        app.order.move(1, true);
+        changed = true;
+    }
+    if (changed) {
+        app.selectedQueueIndex = static_cast<int>(app.order.current());
+        app.cueDisplayDirty = true;
+        app.failedTracks = 0;
+        ensureCurrentVisible(app);
+        markSettingsDirty(app);
+    }
+}
+
+// Manual CUE switches and non-contiguous ranges still seek in the open file.
 bool tryPlayBySeekInOpenFile(App& app, const PlaylistItem& item) {
     if (item.path.empty() || app.openPlaybackPath.empty()) return false;
     if (app.openPlaybackPath != item.path) return false;
@@ -3124,63 +3283,40 @@ bool tryPlayBySeekInOpenFile(App& app, const PlaylistItem& item) {
     return true;
 }
 
-bool takePrefetchFor(App& app, const PlaylistItem& item, WasapiPlayer::WarmOpen& warm,
-                     crystune::paint::DecodedCoverBuffers& coverBuffers, bool& coverRightAlign) {
-    auto result = app.prefetch->take();
-    if (!result) return false;
-    if (result->path != item.path || result->startMs != item.startMs) {
-        crystune::ui::discardInBackground(std::move(result));
-        return false;
-    }
-    warm = std::move(result->warm);
-    if (result->maxDisplayPx == coverDecodeMaxPx(app)) {
-        coverBuffers = std::move(result->coverBuffers);
-    }
-    coverRightAlign = result->coverRightAlign;
-    return warm.usable() || coverBuffers.valid();
-}
-
 void beginColdOrWarmPlay(App& app, const PlaylistItem& item) {
-    WasapiPlayer::WarmOpen warm;
-    crystune::paint::DecodedCoverBuffers coverBuffers;
-    bool coverRightAlign = false;
-    const bool hadPrefetch = takePrefetchFor(app, item, warm, coverBuffers, coverRightAlign);
-    app.coverLoads->invalidate();
-    app.coverTarget.reset();
-    app.folderCoverReady = false;
-    app.coverStale = true;
-    if (coverBuffers.valid()) {
-        const float scale = app.dpiScale > 0.1f ? app.dpiScale : 1.0f;
-        if (applyCoverBuffers(app, coverBuffers,
-                              coverRightAlign ? crystune::paint::BitmapCropAlign::RightCenter
-                                              : crystune::paint::BitmapCropAlign::Center,
-                              scale)) {
-            if (warm.usable()) {
-                app.coverTarget = CoverTarget{item.path, warm.metadata.artwork, coverDecodeMaxPx(app)};
-                app.folderCoverReady = true;
-            }
-            notifyCoverVisualChanged(app);
-        }
-    }
+    auto ready = app.prepared ? std::move(app.prepared) : app.prefetch->take();
     app.openPlaybackPath = item.path;
-    if (hadPrefetch && warm.usable()) {
-        app.player.start(utf8(item.path), &warm);
+    if (ready && ready->path == item.path && ready->startMs == item.startMs &&
+        ready->warm.usable()) {
+        auto artwork = ready->warm.metadata.artwork;
+        app.player.start(utf8(item.path), &ready->warm);
+        adoptCover(app, item.path, artwork);
+        app.prefetch->invalidate();
     } else {
+        crystune::ui::discardInBackground(std::move(ready));
         invalidatePrefetch(app);
+        app.coverLoads->invalidate();
+        app.coverTarget.reset();
+        app.folderCoverReady = false;
+        app.coverStale = true;
         app.player.start(utf8(item.path));
         if (item.startMs) app.player.seek(item.startMs);
     }
 }
 
 void tickPrefetch(App& app) {
-    if (!app.prefetchNextTrack || app.playlist.empty()) return;
+    if (!app.prefetchNextTrack || app.playlist.empty() || app.playFlushPosted || app.prepared ||
+        !app.player.sampleRate()) return;
     if (app.repeat == RepeatMode::One) return;
     const auto state = app.player.state();
     if (state != WasapiPlayer::State::Playing && state != WasapiPlayer::State::Paused) return;
 
     const uint64_t duration = trackDurationMs(app);
     const uint64_t position = trackPositionMs(app);
-    if (duration == 0 || position * 10 < duration * 9) return;
+    // Short songs need enough lead time for the audio already buffered
+    // by the device. Keep the existing 90% threshold on longer tracks.
+    if (duration == 0 || (position < duration - duration / 10 &&
+                          duration - position > 1500)) return;
 
     size_t nextIndex = SIZE_MAX;
     if (!app.order.peekNext(nextIndex, app.repeat == RepeatMode::All)) return;
@@ -3188,50 +3324,49 @@ void tickPrefetch(App& app) {
 
     const auto& current = currentItem(app);
     const auto& next = app.playlist[nextIndex];
-    // Same-file CUE sibling: next switch is a seek, not a cold open — skip warm I/O.
-    if (next.path == current.path) return;
+    // Same-file CUE siblings already have the open decoder they need.
+    if (next.path == current.path && (current.cue || next.cue)) return;
 
     PrefetchTarget target{app.order.current(), current.path, current.startMs,
                           nextIndex, next.path, next.startMs, next.endMs};
     const uint64_t trackLen =
         (next.endMs > next.startMs) ? (next.endMs - next.startMs) : UINT64_MAX;
     const uint64_t primeMs = trackLen == UINT64_MAX ? 10'000ull : std::min<uint64_t>(10'000ull, trackLen);
-    const uint32_t maxDisplayPx = coverDecodeMaxPx(app);
-
     const auto prefetch = app.prefetch;
-    crystune::ui::startAsyncOnce(prefetch, std::move(target),
-        [prefetch, path = next.path, startMs = next.startMs, primeMs,
-         maxDisplayPx](uint64_t generation) {
-        const WorkerComApartment apartment;
-        PrefetchResult result;
-        result.path = path;
-        result.startMs = startMs;
-        result.maxDisplayPx = maxDisplayPx;
-        const bool warmOk = WasapiPlayer::prepareWarmOpen(
-            utf8(path), startMs, primeMs, result.warm, &prefetch->generationToken(), generation);
-        if (!prefetch->current(generation)) return result;
-        if (warmOk && result.warm.metadata.artwork) {
-            result.coverBuffers = crystune::paint::decodeCoverBuffersFromMemory(
-                result.warm.metadata.artwork->data(), result.warm.metadata.artwork->size(),
-                maxDisplayPx);
-        } else if (const auto folder = findFolderCover(path)) {
-            if (prefetch->current(generation)) {
-                const auto bytes = readFileBytesLimited(folder->path, 8 * 1024 * 1024);
-                if (!bytes.empty() && prefetch->current(generation)) {
-                    result.coverBuffers = crystune::paint::decodeCoverBuffersFromMemory(
-                        bytes.data(), bytes.size(), maxDisplayPx);
-                    result.coverRightAlign = folder->rightAlign;
-                }
+    if (prefetch->matches(target)) {
+        auto ready = prefetch->take();
+        if (!ready) return;
+        ready->index = nextIndex;
+        CoverTarget cover{next.path, ready->warm.metadata.artwork, coverDecodeMaxPx(app)};
+        // A CUE item is a range, not a full-file decoder EOF. Retain its
+        // seek-based path and the normal warm start for incompatible formats.
+        if (!current.cue && !next.cue && !current.startMs && !current.endMs &&
+            !next.startMs && !next.endMs && ready->warm.usable()) {
+            const uint64_t token = prefetch->generationToken().load();
+            if (app.player.queueNext(token, utf8(next.path), ready->warm)) {
+                ready->handoff = token;
             }
         }
-        return result;
-    });
+        app.prepared = std::move(ready);
+        loadCover(app.nextCover, cover);
+        return;
+    }
+    crystune::ui::startAsyncOnce(prefetch, std::move(target),
+        [prefetch, path = next.path, startMs = next.startMs, primeMs](uint64_t generation) {
+            PrefetchResult result;
+            result.path = path;
+            result.startMs = startMs;
+            WasapiPlayer::prepareWarmOpen(utf8(path), startMs, primeMs, result.warm,
+                                          &prefetch->generationToken(), generation);
+            return result;
+        });
 }
 
 enum class PlayTrigger { Normal, QueueClick, SkipFailed };
 
 void playCurrent(App& app, PlayTrigger trigger = PlayTrigger::Normal) {
     if (app.playlist.empty()) return;
+    withdrawHandoff(app);
     if (trigger != PlayTrigger::SkipFailed) app.failedTracks = 0;
     app.handledEnd = false;
     app.handledOpenError = false;
@@ -3248,7 +3383,12 @@ void playCurrent(App& app, PlayTrigger trigger = PlayTrigger::Normal) {
         beginColdOrWarmPlay(app, item);
         return;
     }
-    invalidatePrefetch(app);
+    // Keep a matching opening across the posted flush. A later click can
+    // still change the selection before any new audio session starts.
+    if (app.prepared &&
+        (app.prepared->path != item.path || app.prepared->startMs != item.startMs)) {
+        invalidatePrefetch(app);
+    }
     ++app.playFlushGeneration;
     if (!app.playFlushPosted && app.hwnd) {
         app.playFlushPosted = true;
@@ -3356,6 +3496,7 @@ void syncMainWindowSize(App& app, bool clampToWorkArea = true) {
 }
 
 void moveTrack(App& app, int delta) {
+    withdrawHandoff(app);
     if (!app.order.move(delta, true)) return;
     app.selectedQueueIndex = static_cast<int>(app.order.current());
     ensureCurrentVisible(app);
@@ -3366,6 +3507,7 @@ void moveTrack(App& app, int delta) {
 void handleSourceFailure(App& app) {
     if (app.handledOpenError || app.playlist.empty() || app.playFlushPosted ||
         !app.player.sourceFailed()) return;
+    withdrawHandoff(app);
     app.handledOpenError = true;
     if (app.repeat == RepeatMode::One || currentItem(app).path.starts_with(L"\\\\")) return;
     // Keep the existing permutation while looking for a working item. Reshuffling
@@ -3451,6 +3593,8 @@ void appendPlaylist(App& app, std::vector<std::wstring> files) {
 }
 
 void playQueueIndex(App& app, size_t index) {
+    if (index >= app.playlist.size()) return;
+    withdrawHandoff(app);
     if (!app.order.select(index)) return;
     app.selectedQueueIndex = static_cast<int>(index);
     ensureCurrentVisible(app);
@@ -4656,7 +4800,7 @@ void drawGhostButton(ID2D1RenderTarget* rt, IDWriteFactory* dwrite, const RectF&
 
 void drawButton(ID2D1RenderTarget* rt, IDWriteFactory* dwrite, const RectF& rect, float hoverT,
                 bool primary, const wchar_t* glyph, IDWriteTextFormat* symbolFont,
-                const UiPalette& palette, float glowT, float opticalX = 0.0f) {
+                const UiPalette& palette, float glowT, cp::ControlTextCache& transport) {
     const float h = std::clamp(hoverT, 0.0f, 1.0f);
     const float g = std::clamp(glowT, 0.0f, 1.0f);
     if (primary) {
@@ -4692,9 +4836,8 @@ void drawButton(ID2D1RenderTarget* rt, IDWriteFactory* dwrite, const RectF& rect
         bottom = lerpColor(restBottom, hoverSurface, h * 0.85f);
     }
     cp::fillEllipseGradient(rt, rect, palette.dark ? bottom : top, palette.dark ? top : bottom);
-    drawCenteredGlyph(rt, dwrite, symbolFont, glyph, rect,
-                      primary ? palette.textOnAccent : palette.textPrimary, primary ? 1.25f : 1.0f,
-                      opticalX);
+    transport.draw(rt, dwrite, symbolFont, glyph, rect,
+                   primary ? palette.textOnAccent : palette.textPrimary);
 }
 
 void invalidateUi(App& app, crystune::paint::Repaint layers, bool immediate) {
@@ -4751,17 +4894,27 @@ bool hoverNeedsScene(Hit hit, int queueIndex) {
     }
 }
 
-void paintShellLayer(App& app, ID2D1RenderTarget* rt, float logicalWidth, float logicalHeight,
-                     const UiPalette& palette) {
+void paintShellLayer(App& app, ID2D1RenderTarget* rt, const UiPalette& palette) {
+    if (app.solidBackground) {
+        // This target holds only the background. Clear covers both panes at
+        // every DPI without any glow, cover tint or translucent queue overlay.
+        rt->Clear(palette.shellTop.d2d());
+        return;
+    }
     const UiLayout layout = currentLayout(app);
+    const RectF& player = layout.mainArea;
     const float backdropAlpha =
         app.paletteAnimInitialized ? std::clamp(app.animCoverBackdrop.value, 0.0f, 1.0f)
                                    : (app.coverBackdrop ? 1.0f : 0.0f);
     const float shellGlowScale = 1.0f - backdropAlpha;
 
     rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    // Single flat surface — oversized fill kills DPI/rounding 1px seams on the left/top edge.
-    cp::fillRectGradient(rt, RectF(-2.0f, -2.0f, logicalWidth + 4.0f, logicalHeight + 4.0f),
+    // Anchor every brush to the same player coordinates, even at the shared
+    // edge. Only the clip changes when the queue takes over the outer bleed.
+    const RectF playerClip(-2, -2, player.Width + (layout.sideQueue ? 2 : 4),
+                           player.Height + (layout.bottomQueue ? 2 : 4));
+    rt->PushAxisAlignedClip(playerClip.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+    cp::fillRectGradient(rt, RectF(-2.0f, -2.0f, player.Width + 4.0f, player.Height + 4.0f),
                          palette.shellTop, palette.shellBottom, true);
 
     if (shellGlowScale > 0.01f) {
@@ -4771,7 +4924,7 @@ void paintShellLayer(App& app, ID2D1RenderTarget* rt, float logicalWidth, float 
         cp::radialGlow(rt, RectF(-140.0f, -140.0f, 380.0f, 300.0f),
                        static_cast<BYTE>(std::lround(glow1A)), palette.ambientGlow1.GetR(),
                        palette.ambientGlow1.GetG(), palette.ambientGlow1.GetB());
-        cp::radialGlow(rt, RectF(logicalWidth - 280.0f, logicalHeight - 240.0f, 380.0f, 320.0f),
+        cp::radialGlow(rt, RectF(player.Width - 280.0f, player.Height - 240.0f, 380.0f, 320.0f),
                        static_cast<BYTE>(std::lround(glow2A)), palette.ambientGlow2.GetR(),
                        palette.ambientGlow2.GetG(), palette.ambientGlow2.GetB());
     }
@@ -4782,10 +4935,8 @@ void paintShellLayer(App& app, ID2D1RenderTarget* rt, float logicalWidth, float 
         const RectF& area = layout.backdropArea;
         const float bleedL = layout.fullBleed ? 0.0f : 2.0f;
         const float bleedT = 2.0f;
-        const float bleedR = layout.sideQueue ? 0.0f : 2.0f;
-        const float bleedB = layout.bottomQueue ? 0.0f : 2.0f;
-        const RectF clipRect(area.X - bleedL, area.Y - bleedT, area.Width + bleedL + bleedR,
-                             area.Height + bleedT + bleedB);
+        const RectF clipRect(area.X - bleedL, area.Y - bleedT, area.Width + bleedL + 2.0f,
+                             area.Height + bleedT + 2.0f);
 
         rt->PushAxisAlignedClip(clipRect.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
         if (app.coverBackdropBitmap) {
@@ -4830,14 +4981,19 @@ void paintShellLayer(App& app, ID2D1RenderTarget* rt, float logicalWidth, float 
         rt->PopAxisAlignedClip();
     }
 
-    // 右侧与下侧队列均采用统一的扁平分栏背板
+    rt->PopAxisAlignedClip();
+
+    // The translucent queue panel needs an opaque base of its own.
     if (layout.sideQueue || layout.bottomQueue) {
         rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        const RectF& q = layout.queuePanel;
+        const RectF panel(q.X, q.Y, q.Width + 2, q.Height + 2);
+        cp::fillRectGradient(rt, panel, palette.shellTop, palette.shellBottom, true);
         const BYTE qTopA =
             static_cast<BYTE>(std::lround(155.0f + (120.0f - 155.0f) * palette.darkT));
         const BYTE qBotA =
             static_cast<BYTE>(std::lround(175.0f + (140.0f - 175.0f) * palette.darkT));
-        cp::fillRectGradient(rt, layout.queuePanel, withAlpha(palette.panelTop, qTopA),
+        cp::fillRectGradient(rt, panel, withAlpha(palette.panelTop, qTopA),
                              withAlpha(palette.panelBottom, qBotA), true);
     }
     rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -5367,12 +5523,12 @@ void paintSceneLayer(App& app, ID2D1RenderTarget* rt, IDWriteFactory* dwrite,
                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
         }
         drawButton(rt, dwrite, layout.previous, hitT(Hit::Previous), false, kGlyphPrevious,
-                   res.symbol16.Get(), palette, 0.0f);
+                   res.symbol16.Get(), palette, 0.0f, res.transport);
         drawButton(rt, dwrite, layout.play, hitT(Hit::Play), true,
                    activePlaying ? kGlyphPause : kGlyphPlay, res.symbol20.Get(), palette,
-                   hitT(Hit::Play), activePlaying ? 0.0f : 1.0f);
+                   hitT(Hit::Play), res.transport);
         drawButton(rt, dwrite, layout.next, hitT(Hit::Next), false, kGlyphNext,
-                   res.symbol16.Get(), palette, 0.0f);
+                   res.symbol16.Get(), palette, 0.0f, res.transport);
 
         IDWriteTextFormat* miniGhostFont = res.symbol14.Get();
         drawGhostButton(rt, dwrite, layout.miniMode, hitT(Hit::MiniMode), 0.0f, false,
@@ -5463,12 +5619,12 @@ void paintSceneLayer(App& app, ID2D1RenderTarget* rt, IDWriteFactory* dwrite,
     IDWriteTextFormat* skipSym = layout.fullBleed ? res.symbol16.Get() : res.symbol20.Get();
     IDWriteTextFormat* playSym = layout.fullBleed ? res.symbol20.Get() : res.symbol24.Get();
     drawButton(rt, dwrite, layout.previous, hitT(Hit::Previous), false, kGlyphPrevious,
-               skipSym, palette, 0.0f);
+               skipSym, palette, 0.0f, res.transport);
     drawButton(rt, dwrite, layout.play, hitT(Hit::Play), true,
                activePlaying ? kGlyphPause : kGlyphPlay, playSym, palette,
-               hitT(Hit::Play), activePlaying ? 0.0f : 1.0f);
+               hitT(Hit::Play), res.transport);
     drawButton(rt, dwrite, layout.next, hitT(Hit::Next), false, kGlyphNext, skipSym,
-               palette, 0.0f);
+               palette, 0.0f, res.transport);
 
     drawGhostButton(rt, dwrite, layout.mute, hitT(Hit::Mute), app.animMuteActive.value, false,
                     app.muted ? kGlyphMute : kGlyphVolume,
@@ -5494,8 +5650,6 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
 
     const float uiScale = app.dpiScale > 0.1f ? app.dpiScale
                                               : uiScaleFor(app.hwnd, app.queueVisible);
-    const float logicalWidth = width / uiScale;
-    const float logicalHeight = height / uiScale;
     const UiLayout layout = currentLayout(app);
     const UiPalette palette = animatedPalette(app);
     IDWriteFactory* dwrite = app.device.dwrite.Get();
@@ -5505,8 +5659,8 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
     const D2D1_MATRIX_3X2_F scaleTransform = D2D1::Matrix3x2F::Scale(uiScale, uiScale);
     const D2D1_MATRIX_3X2_F identity = D2D1::Matrix3x2F::Identity();
 
-    const auto handleRecreate = [&](HRESULT hr) -> bool {
-        if (hr != D2DERR_RECREATE_TARGET) return false;
+    const auto drawFailed = [&](HRESULT hr) -> bool {
+        if (hr != D2DERR_RECREATE_TARGET) return FAILED(hr);
         app.coverBitmap.Reset();
         app.coverBackdropBitmap.Reset();
         app.coverTarget.reset();
@@ -5521,9 +5675,9 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
         ID2D1RenderTarget* rt = app.device.shellRt.Get();
         rt->BeginDraw();
         rt->SetTransform(scaleTransform);
-        paintShellLayer(app, rt, logicalWidth, logicalHeight, palette);
+        paintShellLayer(app, rt, palette);
         rt->SetTransform(identity);
-        if (handleRecreate(rt->EndDraw())) return;
+        if (drawFailed(rt->EndDraw())) return;
         app.device.shellValid = true;
         app.device.sceneValid = false;
         app.pendingRepaint |= Repaint::Scene;
@@ -5531,7 +5685,7 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
 
     if (!app.device.sceneValid || has(app.pendingRepaint, Repaint::Scene)) {
         ComPtr<ID2D1Bitmap> shellBitmap;
-        app.device.shellRt->GetBitmap(&shellBitmap);
+        if (FAILED(app.device.shellRt->GetBitmap(&shellBitmap))) return;
         ID2D1RenderTarget* rt = app.device.sceneRt.Get();
         rt->BeginDraw();
         rt->SetTransform(identity);
@@ -5539,7 +5693,7 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
         rt->SetTransform(scaleTransform);
         paintSceneLayer(app, rt, dwrite, res, layout, palette);
         rt->SetTransform(identity);
-        if (handleRecreate(rt->EndDraw())) return;
+        if (drawFailed(rt->EndDraw())) return;
         app.device.sceneValid = true;
         app.pendingRepaint |= Repaint::Progress;
     }
@@ -5550,7 +5704,7 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
         wantsProgress && app.device.sceneValid;
 
     ComPtr<ID2D1Bitmap> sceneBitmap;
-    app.device.sceneRt->GetBitmap(&sceneBitmap);
+    if (FAILED(app.device.sceneRt->GetBitmap(&sceneBitmap))) return;
     ID2D1RenderTarget* rt = app.device.hwndRt.Get();
     rt->BeginDraw();
     rt->SetTransform(identity);
@@ -5615,7 +5769,8 @@ void paint(App& app, const RECT& client, const RECT& dirty) {
         paintVolumeOverlay(app, rt, layout, palette);
         rt->SetTransform(identity);
     }
-    if (handleRecreate(rt->EndDraw())) return;
+    if (drawFailed(rt->EndDraw())) return;
+    app.firstFramePresented = true;
     app.pendingRepaint = Repaint::None;
 }
 
@@ -5700,6 +5855,10 @@ SettingsLayout buildSettingsLayout(SettingsTab tab, float scrollY, float logical
     layout.close = RectF(cardRight - 28.0f, 12.0f, 28.0f, 28.0f);
     if (tab == SettingsTab::Hotkeys) {
         layout.resetHotkeys = RectF(layout.close.X - 102.0f, 12.0f, 92.0f, 28.0f);
+    } else if (tab == SettingsTab::General) {
+        // Keep the action in the fixed header so the seven rows still fit at every DPI.
+        layout.defaultPlayer = RectF(layout.close.X - 200.0f, 12.0f, 190.0f, 28.0f);
+        layout.associationSummary = RectF(layout.defaultPlayer.X - 140.0f, 12.0f, 132.0f, 28.0f);
     }
 
     const float controlRight = cardRight - 14.0f;
@@ -5736,7 +5895,7 @@ SettingsLayout buildSettingsLayout(SettingsTab tab, float scrollY, float logical
 
         layout.groupLabelY[0] = y;
         y += 20.0f;
-        layout.groupBox[0] = RectF(cardX, y, layout.contentWidth, 154.0f);
+        layout.groupBox[0] = RectF(cardX, y, layout.contentWidth, 204.0f);
         constexpr float swatchSize = 26.0f;
         constexpr float swatchGap = 8.0f;
         const float swatchBlock =
@@ -5749,8 +5908,9 @@ SettingsLayout buildSettingsLayout(SettingsTab tab, float scrollY, float logical
         }
         placeSeg3(y + 54.0f, 50.0f, 54.0f, 54.0f, 68.0f, layout.themeTrough, layout.cream,
                   layout.dark, layout.systemTheme);
-        layout.coverBackdropToggle = placeToggle(y + 104.0f, 50.0f);
-        y += 154.0f + 14.0f;
+        layout.solidBackgroundToggle = placeToggle(y + 104.0f, 50.0f);
+        layout.coverBackdropToggle = placeToggle(y + 154.0f, 50.0f);
+        y += 204.0f + 14.0f;
 
         layout.groupLabelY[1] = y;
         y += 20.0f;
@@ -5810,12 +5970,14 @@ SettingsLayout buildSettingsLayout(SettingsTab tab, float scrollY, float logical
 
         layout.groupLabelY[1] = y;
         y += 20.0f;
-        layout.groupBox[1] = RectF(cardX, y, layout.contentWidth, 150.0f);
+        layout.groupBox[1] = RectF(cardX, y, layout.contentWidth, 250.0f);
         placeSeg2(y, 50.0f, 178.0f, layout.closeBehaviorTrough, layout.closeToTrayOn,
                   layout.closeToTrayOff);
         layout.singleInstanceToggle = placeToggle(y + 50.0f, 50.0f);
         layout.edgeSnapToggle = placeToggle(y + 100.0f, 50.0f);
-        y += 150.0f;
+        layout.autoCheckToggle = placeToggle(y + 150.0f, 50.0f);
+        layout.updateOnExitToggle = placeToggle(y + 200.0f, 50.0f);
+        y += 250.0f;
     } else {
         layout.groupCount = 3;
         layout.hotkeyHintY = y;
@@ -5844,17 +6006,23 @@ SettingsLayout buildSettingsLayout(SettingsTab tab, float scrollY, float logical
     return layout;
 }
 
-SettingsHit settingsHitTest(const SettingsLayout& layout, float x, float y) {
+SettingsHit settingsHitTest(const SettingsLayout& layout, float x, float y,
+                            bool showingAssociations = false) {
     auto hitChoice = [&](SettingsHitKind kind, const RectF& rect) -> SettingsHit {
         if (contains(rect, x, y)) return SettingsHit{kind, 0, 0};
         return {};
     };
     if (contains(layout.close, x, y)) return {SettingsHitKind::Close, 0, 0};
     if (contains(layout.resetHotkeys, x, y)) return {SettingsHitKind::ResetHotkeys, 0, 0};
+    if (contains(layout.defaultPlayer, x, y)) return {SettingsHitKind::DefaultPlayer, 0, 0};
+    if (contains(layout.associationSummary, x, y)) return {SettingsHitKind::AssociationSummary, 0, 0};
     for (uint32_t i = 0; i < kSettingsTabCount; ++i) {
         if (contains(layout.navTab[i], x, y)) return {SettingsHitKind::Tab, i, 0};
     }
+    // Only the header and navigation remain live in the read-only list.
+    if (showingAssociations) return {SettingsHitKind::DismissAssociations};
 
+    if (auto h = hitChoice(SettingsHitKind::SolidBackgroundToggle, layout.solidBackgroundToggle); h.kind != SettingsHitKind::None) return h;
     if (auto h = hitChoice(SettingsHitKind::CoverBackdropToggle, layout.coverBackdropToggle); h.kind != SettingsHitKind::None) return h;
     if (auto h = hitChoice(SettingsHitKind::Cream, layout.cream); h.kind != SettingsHitKind::None) return h;
     if (auto h = hitChoice(SettingsHitKind::Dark, layout.dark); h.kind != SettingsHitKind::None) return h;
@@ -5887,6 +6055,8 @@ SettingsHit settingsHitTest(const SettingsLayout& layout, float x, float y) {
     if (auto h = hitChoice(SettingsHitKind::CloseToTrayOff, layout.closeToTrayOff); h.kind != SettingsHitKind::None) return h;
     if (auto h = hitChoice(SettingsHitKind::SingleInstanceToggle, layout.singleInstanceToggle); h.kind != SettingsHitKind::None) return h;
     if (auto h = hitChoice(SettingsHitKind::EdgeSnapToggle, layout.edgeSnapToggle); h.kind != SettingsHitKind::None) return h;
+    if (auto h = hitChoice(SettingsHitKind::AutoCheckToggle, layout.autoCheckToggle); h.kind != SettingsHitKind::None) return h;
+    if (auto h = hitChoice(SettingsHitKind::UpdateOnExitToggle, layout.updateOnExitToggle); h.kind != SettingsHitKind::None) return h;
 
     for (uint32_t i = 0; i < static_cast<uint32_t>(crystune::settings::HotkeyAction::Count); ++i) {
         if (contains(layout.hotkeyPrimary[i], x, y)) {
@@ -5948,7 +6118,7 @@ void drawSettingsSegmentPill(ID2D1RenderTarget* rt, const RectF& pillRect, const
 
 void drawSettingsSegmentItem(ID2D1RenderTarget* rt, IDWriteFactory* dwrite, const RectF& rect,
                              float selectedT, float hoverT, const wchar_t* label,
-                             IDWriteTextFormat* font, const UiPalette& palette,
+                             cp::SettingsTextFormats& fonts, const UiPalette& palette,
                              float disabledT = 0.0f, MicroIconKind icon = MicroIconKind::None) {
     const float sel = std::clamp(selectedT, 0.0f, 1.0f);
     const float hov = std::clamp(hoverT, 0.0f, 1.0f);
@@ -5965,14 +6135,12 @@ void drawSettingsSegmentItem(ID2D1RenderTarget* rt, IDWriteFactory* dwrite, cons
     const Color textCol = lerpColor(enabledCol, dimCol, d);
     const Color activeAccent = palette.dark ? palette.accentSecondary : palette.accentStrong;
     const Color iconAccent = lerpColor(textCol, activeAccent, sel * (1.0f - d));
+    const float prefix = icon == MicroIconKind::None ? 0.0f : 17.0f;
+    const float left = fonts.controls.draw(rt, dwrite, fonts.option.Get(), label, rect, textCol,
+                                           prefix);
     if (icon != MicroIconKind::None) {
-        const RectF iconBox(rect.X + 9.0f, rect.Y + (rect.Height - 9.0f) * 0.5f, 12.0f, 9.0f);
+        const RectF iconBox(left, rect.Y + (rect.Height - 9.0f) * 0.5f, 12.0f, 9.0f);
         drawMicroWireframe(rt, iconBox, icon, textCol, iconAccent);
-        const RectF textRect(rect.X + 21.0f, rect.Y + 0.5f, rect.Width - 25.0f, rect.Height);
-        cp::drawText(rt, dwrite, font, label, textRect, textCol, DWRITE_TEXT_ALIGNMENT_CENTER,
-                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-    } else {
-        drawCenteredLabel(rt, dwrite, font, label, rect, textCol);
     }
 }
 
@@ -6155,6 +6323,10 @@ void updateSettingsAnimTargets(App& app, bool snapAll = false) {
     applyTarget(sa.closeHover, app.settingsHover.kind == SettingsHitKind::Close ? 1.0f : 0.0f);
     applyTarget(sa.resetHover,
                 app.settingsHover.kind == SettingsHitKind::ResetHotkeys ? 1.0f : 0.0f);
+    applyTarget(sa.defaultPlayerHover,
+                app.settingsHover.kind == SettingsHitKind::DefaultPlayer ? 1.0f : 0.0f);
+    applyTarget(sa.associationHover,
+                app.settingsHover.kind == SettingsHitKind::AssociationSummary ? 1.0f : 0.0f);
     applyTarget(sa.seekMinusHover,
                 app.settingsHover.kind == SettingsHitKind::SeekMinus ? 1.0f : 0.0f);
     applyTarget(sa.seekPlusHover,
@@ -6173,12 +6345,15 @@ void updateSettingsAnimTargets(App& app, bool snapAll = false) {
         applyTarget(t.onT, on ? 1.0f : 0.0f);
         applyTarget(t.hoverT, app.settingsHover.kind == kind ? 1.0f : 0.0f);
     };
+    setToggle(sa.solidBackground, app.solidBackground, SettingsHitKind::SolidBackgroundToggle);
     setToggle(sa.coverBackdrop, app.coverBackdrop, SettingsHitKind::CoverBackdropToggle);
     setToggle(sa.numberKeySeek, app.numberKeySeek, SettingsHitKind::NumberKeySeekToggle);
     setToggle(sa.prefetchNext, app.prefetchNextTrack, SettingsHitKind::PrefetchNextToggle);
     setToggle(sa.cueAsPlaylist, app.cueAsPlaylist, SettingsHitKind::CueAsPlaylistToggle);
     setToggle(sa.singleInstance, app.singleInstance, SettingsHitKind::SingleInstanceToggle);
     setToggle(sa.edgeSnap, app.edgeSnap, SettingsHitKind::EdgeSnapToggle);
+    setToggle(sa.autoCheck, app.updater.autoCheck, SettingsHitKind::AutoCheckToggle);
+    setToggle(sa.updateOnExit, app.updater.onExit, SettingsHitKind::UpdateOnExitToggle);
 
     auto setSegGroup = [&](SettingsSegmentGroupAnim& grp, size_t count, int activeIdx,
                            const RectF* rects, int hoverIdx) {
@@ -6307,6 +6482,8 @@ bool visitSettingsAnimChannels(SettingsAnimState& sa, Fn&& fn) {
     for (auto& ch : sa.tabHover) result |= fn(ch);
     result |= fn(sa.closeHover);
     result |= fn(sa.resetHover);
+    result |= fn(sa.defaultPlayerHover);
+    result |= fn(sa.associationHover);
     result |= fn(sa.seekMinusHover);
     result |= fn(sa.seekPlusHover);
     for (auto& ch : sa.swatchSelected) result |= fn(ch);
@@ -6316,12 +6493,15 @@ bool visitSettingsAnimChannels(SettingsAnimState& sa, Fn&& fn) {
         result |= fn(t.onT);
         result |= fn(t.hoverT);
     };
+    visitToggle(sa.solidBackground);
     visitToggle(sa.coverBackdrop);
     visitToggle(sa.numberKeySeek);
     visitToggle(sa.prefetchNext);
     visitToggle(sa.cueAsPlaylist);
     visitToggle(sa.singleInstance);
     visitToggle(sa.edgeSnap);
+    visitToggle(sa.autoCheck);
+    visitToggle(sa.updateOnExit);
     auto visitSeg = [&](SettingsSegmentGroupAnim& g) {
         result |= fn(g.pillX);
         result |= fn(g.pillW);
@@ -6387,6 +6567,95 @@ void tickSettingsAnimations(App& app) {
     }
 }
 
+const wchar_t* defaultPlayerLabel(const App& app) {
+    return app.defaultPlayerRequest.valid()
+        ? tr(app, L"正在打开系统设置…", L"Opening Settings…")
+        : tr(app, L"设置默认文件关联", L"Set default file associations");
+}
+
+std::wstring associationLabel(const App& app) {
+    if (!app.associations) return tr(app, L"正在检查…", L"Checking…");
+    const auto& status = *app.associations;
+    const auto total = std::to_wstring(status.formats.size());
+    const auto unknown = status.count(AssociationState::Unknown);
+    if (unknown == status.formats.size()) return tr(app, L"无法确认", L"Unavailable");
+    if (status.complete())
+        return app.language == UiLanguage::Chinese ? L"已全部关联" : L"All " + total + L" linked";
+    const auto linked = std::to_wstring(status.count());
+    if (unknown) {
+        const auto missing = std::to_wstring(unknown);
+        return app.language == UiLanguage::Chinese ? L"关联 " + linked + L" · 未知 " + missing
+                                                  : linked + L" linked, " + missing + L" N/A";
+    }
+    const auto ratio = linked + L" / " + total;
+    return app.language == UiLanguage::Chinese ? L"已关联 " + ratio : ratio + L" linked";
+}
+
+constexpr AssociationState kAssociationGroups[] = {
+    AssociationState::Current, AssociationState::Other, AssociationState::Unknown};
+constexpr size_t kFormatColumns = 6;
+constexpr float kFormatRow = 28.0f;
+constexpr float kFormatHeading = 26.0f;
+
+RectF associationDetailsRect(const SettingsLayout& layout, const AssociationStatus& status) {
+    // Omit empty groups and reserve space for the heading and footnote.
+    float height = 64.0f;
+    for (auto state : kAssociationGroups) {
+        const size_t count = status.count(state);
+        if (count) height += kFormatHeading + kFormatRow * ((count + kFormatColumns - 1) / kFormatColumns);
+    }
+    return RectF(layout.groupBox[0].X, kSettingsContentTop + 2.0f, layout.contentWidth, height);
+}
+
+void drawAssociationDetails(App& app, ID2D1RenderTarget* rt, const SettingsLayout& layout,
+                            const UiPalette& palette) {
+    const auto& status = *app.associations;
+    const auto box = associationDetailsRect(layout, status);
+    auto* dw = app.device.dwrite.Get();
+    auto& fonts = app.settingsPaintResources;
+    const auto accent = palette.dark ? palette.accentSecondary : palette.accentStrong;
+    const auto background = palette.panelTop;
+    cp::fillRounded(rt, box, 10.0f, background);
+    cp::drawRoundedStroke(rt, box, 10.0f, palette.panelBorder);
+    const float x = box.X + 14.0f, width = box.Width - 28.0f;
+    cp::drawText(rt, dw, fonts.section.Get(),
+                 tr(app, L"当前这份 Crystune 的文件关联", L"File associations for this copy of Crystune"),
+                 RectF(x, box.Y + 9.0f, width, 20.0f), palette.textPrimary,
+                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    const float step = width / kFormatColumns;
+    float y = box.Y + 30.0f;
+    for (auto state : kAssociationGroups) {
+        if (!status.count(state)) continue;
+        const bool linked = state == AssociationState::Current;
+        const auto* heading = linked ? tr(app, L"已关联", L"Linked")
+            : state == AssociationState::Other ? tr(app, L"未关联", L"Not linked")
+                                              : tr(app, L"无法确认", L"Unknown");
+        cp::drawText(rt, dw, fonts.group.Get(), heading, RectF(x, y, width, kFormatHeading),
+                     linked ? accent : palette.textSecondary,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        y += kFormatHeading;
+        size_t column = 0;
+        for (size_t i = 0; i < status.formats.size(); ++i) {
+            if (status.formats[i] != state) continue;
+            const RectF cell(x + column * step, y, step - 6.0f, kFormatRow - 5.0f);
+            cp::fillRounded(rt, cell, 6.0f, lerpColor(background, linked ? accent : palette.textPrimary,
+                                                       linked ? 0.12f : 0.06f));
+            fonts.controls.draw(rt, dw, fonts.option.Get(), crystune::defaults::kExtensions[i],
+                                cell, linked ? accent : palette.textPrimary);
+            if (++column == kFormatColumns) {
+                column = 0;
+                y += kFormatRow;
+            }
+        }
+        if (column) y += kFormatRow;
+    }
+    cp::drawText(rt, dw, fonts.body.Get(),
+                 tr(app, L"在 Windows「默认应用」中逐项选择，返回后自动刷新。",
+                    L"Choose file types in Windows Default apps. This list refreshes on return."),
+                 RectF(x, y + 4.0f, width, 18.0f), palette.textSecondary,
+                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+}
+
 HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, float logicalWidth,
                               float logicalHeight) {
     if (!rt) return E_POINTER;
@@ -6427,26 +6696,31 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
     rt->BeginDraw();
     rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
     rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    cp::fillRectGradient(rt, RectF(-2.0f, -2.0f, logicalWidth + 4.0f, logicalHeight + 4.0f),
-                         palette.shellTop, palette.shellBottom, true);
-    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    cp::radialGlow(rt, RectF(-90.0f, -100.0f, 320.0f, 260.0f),
-                   static_cast<BYTE>(std::lround(16.0f + 10.0f * palette.darkT)),
-                   palette.ambientGlow1.GetR(), palette.ambientGlow1.GetG(),
-                   palette.ambientGlow1.GetB());
-    cp::radialGlow(rt, RectF(logicalWidth - 260.0f, logicalHeight - 220.0f, 340.0f, 280.0f),
-                   static_cast<BYTE>(std::lround(12.0f + 8.0f * palette.darkT)),
-                   palette.ambientGlow2.GetR(), palette.ambientGlow2.GetG(),
-                   palette.ambientGlow2.GetB());
+    if (app.solidBackground) {
+        rt->Clear(palette.shellTop.d2d());
+    } else {
+        cp::fillRectGradient(rt, RectF(-2.0f, -2.0f, logicalWidth + 4.0f, logicalHeight + 4.0f),
+                             palette.shellTop, palette.shellBottom, true);
+        rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        cp::radialGlow(rt, RectF(-90.0f, -100.0f, 320.0f, 260.0f),
+                       static_cast<BYTE>(std::lround(16.0f + 10.0f * palette.darkT)),
+                       palette.ambientGlow1.GetR(), palette.ambientGlow1.GetG(),
+                       palette.ambientGlow1.GetB());
+        cp::radialGlow(rt, RectF(logicalWidth - 260.0f, logicalHeight - 220.0f, 340.0f, 280.0f),
+                       static_cast<BYTE>(std::lround(12.0f + 8.0f * palette.darkT)),
+                       palette.ambientGlow2.GetR(), palette.ambientGlow2.GetG(),
+                       palette.ambientGlow2.GetB());
 
-    // Left navigation rail (aligned cleanly with Side Queue visual cadence)
-    const BYTE railTopA =
-        static_cast<BYTE>(std::lround(115.0f + (78.0f - 115.0f) * palette.darkT));
-    const BYTE railBotA =
-        static_cast<BYTE>(std::lround(135.0f + (96.0f - 135.0f) * palette.darkT));
-    cp::fillRectGradient(rt, RectF(-2.0f, -2.0f, kSettingsSidebarW + 2.0f, logicalHeight + 4.0f),
-                         withAlpha(palette.panelBottom, railTopA),
-                         withAlpha(palette.panelBottom, railBotA), true);
+        // Left navigation rail (aligned cleanly with Side Queue visual cadence)
+        const BYTE railTopA =
+            static_cast<BYTE>(std::lround(115.0f + (78.0f - 115.0f) * palette.darkT));
+        const BYTE railBotA =
+            static_cast<BYTE>(std::lround(135.0f + (96.0f - 135.0f) * palette.darkT));
+        cp::fillRectGradient(rt, RectF(-2.0f, -2.0f, kSettingsSidebarW + 2.0f, logicalHeight + 4.0f),
+                             withAlpha(palette.panelBottom, railTopA),
+                             withAlpha(palette.panelBottom, railBotA), true);
+    }
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     const BYTE railDivA =
         static_cast<BYTE>(std::lround(130.0f + (45.0f - 130.0f) * palette.darkT));
     const Color railDivCol = withAlpha(palette.panelBorder, railDivA);
@@ -6501,12 +6775,12 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
     if (tab == SettingsTab::Appearance) {
         // Group 0: Theme Pack, Appearance Mode & Backdrop
         {
-            const float heights[3] = {54.0f, 50.0f, 50.0f};
+            const float heights[] = {54.0f, 50.0f, 50.0f, 50.0f};
             const RectF& box = layout.groupBox[0];
             drawSettingsGroupCard(rt, dwrite, box, layout.groupLabelY[0],
-                                  tr(app, L"主题与背景", L"Theme & Backdrop"), heights, 3,
+                                  tr(app, L"主题与背景", L"Theme & Backdrop"), heights, std::size(heights),
                                   fonts.group.Get(), palette);
-            std::wstring sub = app.coverBackdrop
+            std::wstring sub = app.coverBackdrop || app.solidBackground
                 ? tr(app, L"同步图标与强调色 · ", L"Icon & accent · ")
                 : tr(app, L"同步图标与配色 · ", L"Icon & palette · ");
             sub += appIconVariantName(app.appIconVariant, chinese);
@@ -6536,17 +6810,27 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                 palette, themeDisabledT);
             drawSettingsSegmentItem(rt, dwrite, layout.cream, sa.theme.segSelected[0].value,
                                     sa.theme.segHover[0].value, tr(app, L"浅色", L"Light"),
-                                    fonts.option.Get(), palette, themeDisabledT);
+                                    fonts, palette, themeDisabledT);
             drawSettingsSegmentItem(rt, dwrite, layout.dark, sa.theme.segSelected[1].value,
                                     sa.theme.segHover[1].value, tr(app, L"深色", L"Dark"),
-                                    fonts.option.Get(), palette, themeDisabledT);
+                                    fonts, palette, themeDisabledT);
             drawSettingsSegmentItem(rt, dwrite, layout.systemTheme, sa.theme.segSelected[2].value,
                                     sa.theme.segHover[2].value,
-                                    tr(app, L"跟随系统", L"System"), fonts.option.Get(), palette,
+                                    tr(app, L"跟随系统", L"System"), fonts, palette,
                                     themeDisabledT);
 
             drawSettingsRowLabel(
                 rt, dwrite, cardX, box.Y + 104.0f, 50.0f,
+                labelWidthFor(layout.solidBackgroundToggle.X),
+                tr(app, L"黑白纯色背景", L"Monochrome background"),
+                tr(app, L"只随明暗模式切换，开启后关闭封面色调",
+                   L"Use white or charcoal instead of a cover tint"),
+                fonts.section.Get(), fonts.body.Get(), palette);
+            drawSettingsToggle(rt, layout.solidBackgroundToggle, sa.solidBackground.onT.value,
+                               sa.solidBackground.hoverT.value, palette);
+
+            drawSettingsRowLabel(
+                rt, dwrite, cardX, box.Y + 154.0f, 50.0f,
                 labelWidthFor(layout.coverBackdropToggle.X),
                 tr(app, L"封面色调背景", L"Cover backdrop"),
                 tr(app, L"柔和取色铺满正文区域并自动适配对比色",
@@ -6575,10 +6859,10 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                 palette);
             drawSettingsSegmentItem(rt, dwrite, layout.coverCard, sa.coverStyle.segSelected[0].value,
                                     sa.coverStyle.segHover[0].value, tr(app, L"小", L"Small"),
-                                    fonts.option.Get(), palette, 0.0f, MicroIconKind::CoverCard);
+                                    fonts, palette, 0.0f, MicroIconKind::CoverCard);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.coverFullBleed, sa.coverStyle.segSelected[1].value,
-                sa.coverStyle.segHover[1].value, tr(app, L"大", L"Large"), fonts.option.Get(),
+                sa.coverStyle.segHover[1].value, tr(app, L"大", L"Large"), fonts,
                 palette, 0.0f, MicroIconKind::CoverFull);
 
             drawSettingsRowLabel(
@@ -6593,11 +6877,11 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                 palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.queueBottom, sa.queuePos.segSelected[0].value,
-                sa.queuePos.segHover[0].value, tr(app, L"下方", L"Bottom"), fonts.option.Get(),
+                sa.queuePos.segHover[0].value, tr(app, L"下方", L"Bottom"), fonts,
                 palette, 0.0f, MicroIconKind::QueueBottom);
             drawSettingsSegmentItem(rt, dwrite, layout.queueSide, sa.queuePos.segSelected[1].value,
                                     sa.queuePos.segHover[1].value, tr(app, L"右侧", L"Side"),
-                                    fonts.option.Get(), palette, 0.0f, MicroIconKind::QueueSide);
+                                    fonts, palette, 0.0f, MicroIconKind::QueueSide);
 
             drawSettingsRowLabel(
                 rt, dwrite, cardX, box.Y + 100.0f, 50.0f, labelWidthFor(layout.queueRightTrough.X),
@@ -6612,18 +6896,18 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
             drawSettingsSegmentItem(
                 rt, dwrite, layout.queueRightArtist, sa.queueRight.segSelected[0].value,
                 sa.queueRight.segHover[0].value, tr(app, L"艺术家", L"Artist"),
-                fonts.option.Get(), palette);
+                fonts, palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.queueRightFormat, sa.queueRight.segSelected[1].value,
                 sa.queueRight.segHover[1].value, tr(app, L"格式", L"Format"),
-                fonts.option.Get(), palette);
+                fonts, palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.queueRightFolder, sa.queueRight.segSelected[2].value,
                 sa.queueRight.segHover[2].value, tr(app, L"文件夹", L"Folder"),
-                fonts.option.Get(), palette);
+                fonts, palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.queueRightNone, sa.queueRight.segSelected[3].value,
-                sa.queueRight.segHover[3].value, tr(app, L"无", L"None"), fonts.option.Get(),
+                sa.queueRight.segHover[3].value, tr(app, L"无", L"None"), fonts,
                 palette);
         }
     } else if (tab == SettingsTab::Playback) {
@@ -6657,10 +6941,10 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
             drawSettingsSegmentItem(
                 rt, dwrite, layout.wheelVolume, sa.wheelMode.segSelected[0].value,
                 sa.wheelMode.segHover[0].value, tr(app, L"调节音量", L"Volume"),
-                fonts.option.Get(), palette);
+                fonts, palette);
             drawSettingsSegmentItem(rt, dwrite, layout.wheelSeek, sa.wheelMode.segSelected[1].value,
                                     sa.wheelMode.segHover[1].value, tr(app, L"调节进度", L"Seek"),
-                                    fonts.option.Get(), palette);
+                                    fonts, palette);
 
             drawSettingsRowLabel(
                 rt, dwrite, cardX, box.Y + 100.0f, 50.0f,
@@ -6682,7 +6966,7 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
             drawSettingsRowLabel(
                 rt, dwrite, cardX, box.Y, 50.0f, labelWidthFor(layout.prefetchNextToggle.X),
                 tr(app, L"预载下一首", L"Prefetch next"),
-                tr(app, L"超过 90% 时预载封面与开头 10 秒", L"Prepare art & ~10s audio after 90%"),
+                tr(app, L"提前加载封面和音频，兼容曲目无缝衔接", L"Gapless playback for compatible tracks"),
                 fonts.section.Get(), fonts.body.Get(), palette);
             drawSettingsToggle(rt, layout.prefetchNextToggle, sa.prefetchNext.onT.value,
                                sa.prefetchNext.hoverT.value, palette);
@@ -6697,6 +6981,8 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
             drawSettingsToggle(rt, layout.cueAsPlaylistToggle, sa.cueAsPlaylist.onT.value,
                                sa.cueAsPlaylist.hoverT.value, palette);
         }
+    } else if (tab == SettingsTab::General && app.showAssociationDetails && app.associations) {
+        drawAssociationDetails(app, rt, layout, palette);
     } else if (tab == SettingsTab::General) {
         // Group 0: Interface & Startup
         {
@@ -6716,10 +7002,10 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                           sa.language.pillW.value, 24.0f),
                 palette);
             drawSettingsSegmentItem(rt, dwrite, layout.chinese, sa.language.segSelected[0].value,
-                                    sa.language.segHover[0].value, L"简体中文", fonts.option.Get(),
+                                    sa.language.segHover[0].value, L"简体中文", fonts,
                                     palette);
             drawSettingsSegmentItem(rt, dwrite, layout.english, sa.language.segSelected[1].value,
-                                    sa.language.segHover[1].value, L"English", fonts.option.Get(),
+                                    sa.language.segHover[1].value, L"English", fonts,
                                     palette);
 
             drawSettingsRowLabel(
@@ -6734,20 +7020,20 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                 palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.startupCentered, sa.startup.segSelected[0].value,
-                sa.startup.segHover[0].value, tr(app, L"始终居中", L"Center"), fonts.option.Get(),
+                sa.startup.segHover[0].value, tr(app, L"始终居中", L"Center"), fonts,
                 palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.startupRemembered, sa.startup.segSelected[1].value,
                 sa.startup.segHover[1].value, tr(app, L"记住位置", L"Remember"),
-                fonts.option.Get(), palette);
+                fonts, palette);
         }
 
-        // Group 1: Window Behavior
+        // Group 1: Window behavior and updates
         {
-            const float heights[3] = {50.0f, 50.0f, 50.0f};
+            const float heights[5] = {50.0f, 50.0f, 50.0f, 50.0f, 50.0f};
             const RectF& box = layout.groupBox[1];
             drawSettingsGroupCard(rt, dwrite, box, layout.groupLabelY[1],
-                                  tr(app, L"窗口行为", L"Window Behavior"), heights, 3,
+                                  tr(app, L"窗口与更新", L"Window & Updates"), heights, 5,
                                   fonts.group.Get(), palette);
             drawSettingsRowLabel(
                 rt, dwrite, cardX, box.Y, 50.0f, labelWidthFor(layout.closeBehaviorTrough.X),
@@ -6762,11 +7048,11 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
             drawSettingsSegmentItem(
                 rt, dwrite, layout.closeToTrayOn, sa.closeBehavior.segSelected[0].value,
                 sa.closeBehavior.segHover[0].value, tr(app, L"收起到托盘", L"Hide to tray"),
-                fonts.option.Get(), palette);
+                fonts, palette);
             drawSettingsSegmentItem(
                 rt, dwrite, layout.closeToTrayOff, sa.closeBehavior.segSelected[1].value,
                 sa.closeBehavior.segHover[1].value, tr(app, L"直接退出", L"Quit app"),
-                fonts.option.Get(), palette);
+                fonts, palette);
 
             drawSettingsRowLabel(
                 rt, dwrite, cardX, box.Y + 50.0f, 50.0f,
@@ -6787,6 +7073,24 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                 fonts.section.Get(), fonts.body.Get(), palette);
             drawSettingsToggle(rt, layout.edgeSnapToggle, sa.edgeSnap.onT.value,
                                sa.edgeSnap.hoverT.value, palette);
+
+            drawSettingsRowLabel(
+                rt, dwrite, cardX, box.Y + 150.0f, 50.0f, labelWidthFor(layout.autoCheckToggle.X),
+                tr(app, L"自动检查更新", L"Check for updates automatically"),
+                tr(app, L"启动时及之后每 24 小时连接 GitHub，可在「关于」里更新",
+                   L"Check GitHub at startup and every 24 hours. Update in About."),
+                fonts.section.Get(), fonts.body.Get(), palette);
+            drawSettingsToggle(rt, layout.autoCheckToggle, sa.autoCheck.onT.value,
+                               sa.autoCheck.hoverT.value, palette);
+
+            drawSettingsRowLabel(
+                rt, dwrite, cardX, box.Y + 200.0f, 50.0f, labelWidthFor(layout.updateOnExitToggle.X),
+                tr(app, L"关闭软件时自动更新", L"Update automatically on exit"),
+                tr(app, L"后台下载正式版，退出时安装。收起到托盘时不安装",
+                   L"Install stable releases on quit. Hiding to the tray skips updates."),
+                fonts.section.Get(), fonts.body.Get(), palette);
+            drawSettingsToggle(rt, layout.updateOnExitToggle, sa.updateOnExit.onT.value,
+                               sa.updateOnExit.hoverT.value, palette);
         }
     } else {
         // Hotkeys Tab
@@ -6856,9 +7160,38 @@ HRESULT paintSettingsToTarget(App& app, ID2D1RenderTarget* rt, float scale, floa
                   logicalWidth - kSettingsSidebarW - 1.0f, 1.0f),
             hdiv, hdiv, false);
     }
+    const float titleWidth = tab == SettingsTab::General
+        ? layout.associationSummary.X - cardX - 8.0f : 260.0f;
     cp::drawText(rt, dwrite, fonts.title.Get(), tabTitles[static_cast<size_t>(tab)],
-                 RectF(cardX, 13.0f, 260.0f, 26.0f), primary, DWRITE_TEXT_ALIGNMENT_LEADING,
+                 RectF(cardX, 13.0f, titleWidth, 26.0f), primary, DWRITE_TEXT_ALIGNMENT_LEADING,
                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+    if (tab == SettingsTab::General) {
+        const auto& summary = layout.associationSummary;
+        const auto accent = palette.dark ? palette.accentSecondary : palette.accentStrong;
+        const float emphasis = app.showAssociationDetails ? 1.0f : sa.associationHover.value;
+        const auto text = app.associations && app.associations->complete()
+            ? accent : lerpColor(secondary, accent, emphasis);
+        cp::fillRounded(rt, summary, kShellRadius, scaleAlpha(accent, 0.11f * emphasis));
+        const float iconX = fonts.controls.draw(rt, dwrite, fonts.option.Get(),
+            associationLabel(app).c_str(), summary, text, app.associations ? 20.0f : 0.0f);
+        if (app.associations)
+            fonts.controls.draw(rt, dwrite, fonts.symbol.Get(),
+                app.showAssociationDetails ? kGlyphCollapse : kGlyphExpand,
+                RectF(iconX, summary.Y, 14.0f, summary.Height), text);
+
+        const auto& button = layout.defaultPlayer;
+        const float hover = sa.defaultPlayerHover.value;
+        const auto ink = app.defaultPlayerRequest.valid() ? secondary : accent;
+        cp::fillRounded(rt, button, kShellRadius,
+                        lerpColor(palette.panelTop, ink, 0.08f + 0.10f * hover));
+        cp::drawRoundedStroke(rt, button, kShellRadius, lerpColor(palette.panelBorder, ink, hover));
+        // Center the complete icon and text pair, including localized labels.
+        const float left = fonts.controls.draw(rt, dwrite, fonts.option.Get(), defaultPlayerLabel(app),
+                                               button, ink, 22.0f);
+        fonts.controls.draw(rt, dwrite, fonts.symbol.Get(), kGlyphOpenInNewWindow,
+                            RectF(left, button.Y, 15.0f, button.Height), ink);
+    }
 
     if (tab == SettingsTab::Hotkeys && layout.resetHotkeys.Width > 0.0f) {
         const float hoverResetT = sa.resetHover.value;
@@ -6915,6 +7248,76 @@ void paintSettings(App& app, const RECT& client) {
     }
 }
 
+RectF aboutUpdateButton(float width) {
+    return RectF(width - 194.0f, 19.0f, 166.0f, 32.0f);
+}
+
+bool aboutUpdateHit(float x, float y) {
+    return contains(aboutUpdateButton(kAboutLogicalWidth), x, y);
+}
+
+RectF aboutReleasesLink(float width, float height) {
+    return RectF(width - 132.0f, height - 36.0f, 104.0f, 30.0f);
+}
+
+bool aboutReleasesHit(float x, float y) {
+    return contains(aboutReleasesLink(kAboutLogicalWidth, kAboutLogicalHeight), x, y);
+}
+
+void openReleases(const App& app) {
+    ShellExecuteW(app.aboutHwnd, L"open", L"https://github.com/MitsukiJoe/Crystune/releases",
+                  nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+struct UpdateLabel {
+    const wchar_t* button;
+    std::wstring detail;
+    bool busy = false;
+};
+
+UpdateLabel aboutUpdateLabel(const App& app) {
+    using crystune::update::Phase;
+    const auto& updater = app.updater;
+    const auto* check = tr(app, L"检查更新", L"Check for updates");
+    if (updater.cancelling()) return {tr(app, L"正在取消…", L"Cancelling…"), L"", true};
+    const auto version = tr(app, updater.preview() ? L"预览版 " : L"正式版 ",
+                            updater.preview() ? L"Preview " : L"Release ") + updater.version();
+    switch (updater.phase()) {
+    case Phase::Checking:
+        return {tr(app, L"正在检查…", L"Checking…"), L"", true};
+    case Phase::Current:
+        return {check, tr(app, L"暂无可用更新", L"No updates available")};
+    case Phase::Available:
+    case Phase::Ready:
+        return {tr(app, L"立即更新并重启", L"Update and restart"),
+                updater.shouldInstall() && !updater.restartRequested()
+                    ? tr(app, L"退出时安装 ", L"Ready on exit · ") + updater.version() : version};
+    case Phase::Downloading:
+        return {tr(app, L"下载并校验中…", L"Downloading…"), version, true};
+    case Phase::CheckFailed:
+        return {tr(app, L"重新检查", L"Check again"),
+                tr(app, L"检查失败，请稍后重试", L"Check failed. Try again later.")};
+    case Phase::DownloadFailed:
+        return {tr(app, L"重新下载并重启", L"Retry and restart"),
+                tr(app, L"下载或校验失败", L"Download or verification failed")};
+    case Phase::Manual:
+        return {tr(app, L"打开发行页", L"Open releases"),
+                tr(app, L"无法替换程序，请手动更新", L"Cannot replace app. Update manually.")};
+    default:
+        return {check, updater.autoCheck ? L"" : tr(app, L"已关闭自动检查", L"Automatic checks off")};
+    }
+}
+
+void activateUpdate(App& app) {
+    if (app.updater.phase() == crystune::update::Phase::Manual) {
+        openReleases(app);
+        return;
+    }
+    app.updater.activate(GetTickCount64());
+    if (app.aboutHwnd) InvalidateRect(app.aboutHwnd, nullptr, FALSE);
+    if (app.updater.restartRequested()) requestAppQuit(app);
+}
+
 HRESULT paintAboutToTarget(App& app, ID2D1RenderTarget* rt, float scale, float logicalWidth,
                            float logicalHeight) {
     if (!rt) return E_POINTER;
@@ -6934,13 +7337,13 @@ HRESULT paintAboutToTarget(App& app, ID2D1RenderTarget* rt, float scale, float l
     AboutBlock blocks[] = {
         {tr(app, L"轻量的本地音乐播放器", L"A lightweight player for local music"),
          tr(app,
-            L"拖入音乐或 M3U / M3U8 播放列表即可播放。打开 CUE 可按章节跳转，"
-            L"也可将分轨加入队列。支持封面取色、迷你窗口置顶和系统媒体键。\n"
-            L"Crystune 使用 Rust 解码核心，通过 WASAPI 输出音频。",
-            L"Drop in music or playlists (M3U/M3U8). Open a CUE sheet to jump between "
-            L"chapters or add individual tracks to the queue.\n"
-            L"Use media keys, pin the mini player or match colors to the cover.\n"
-            L"Crystune uses a Rust decoder and native Windows audio (WASAPI).")},
+            L"拖入音乐或 M3U / M3U8 即可播放。支持 CUE 分轨、媒体键、迷你窗口置顶、"
+            L"纯色和封面色调背景。在「常规与窗口」管理文件关联。\n"
+            L"Rust 解码，WASAPI 输出。兼容曲目预载后可无缝衔接。安装更新前会验证发布签名。",
+            L"Drop in music or M3U/M3U8 playlists. Use CUE tracks, media keys, "
+            L"a pinned mini player and solid or cover-tinted backgrounds. "
+            L"Manage file associations in General.\n"
+            L"Rust decoding, WASAPI output, gapless playback for compatible preloaded tracks and signed updates.")},
         {tr(app, L"支持的音频格式", L"Supported audio"),
          tr(app,
             L"有损　MP1 / MP2 / MP3、AAC-LC、Opus、Vorbis、Musepack\n"
@@ -7024,11 +7427,23 @@ HRESULT paintAboutToTarget(App& app, ID2D1RenderTarget* rt, float scale, float l
         cp::drawTextPoint(rt, dwrite, fonts.title.Get(), L"Crystune", 92, 26, palette.textPrimary);
     }
     if (fonts.body) {
-        cp::drawTextPoint(rt, dwrite, fonts.body.Get(),
-                          tr(app, L"0.1.0 预览版 · Windows x64",
-                             L"0.1.0 Preview · Windows x64"),
-                          93, 54, palette.textSecondary);
+        cp::drawText(rt, dwrite, fonts.body.Get(), CRYSTUNE_VERSION_W L" · Windows x64",
+                     RectF(93, 54, 180, 20), palette.textSecondary, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
     }
+    const auto update = aboutUpdateLabel(app);
+    const RectF button = aboutUpdateButton(logicalWidth);
+    const bool hover = app.updateHover && !update.busy;
+    const auto ink = palette.dark ? palette.accentSecondary : palette.accentStrong;
+    cp::fillRounded(rt, button, 8.0f, lerpColor(palette.panelTop, ink, hover ? 0.18f : 0.08f));
+    const bool focused = app.aboutFocus == AboutFocus::Update;
+    cp::drawRoundedStroke(rt, button, 8.0f, (focused || hover) ? ink : palette.panelBorder,
+                          focused ? 2.0f : 1.0f);
+    fonts.controls.draw(rt, dwrite, fonts.option.Get(), update.button, button,
+                        update.busy ? palette.textSecondary : ink);
+    cp::drawText(rt, dwrite, fonts.body.Get(), update.detail.c_str(),
+                 RectF(button.X - 22.0f, 54.0f, button.Width + 44.0f, 20.0f), palette.textSecondary,
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
 
     if (maxScroll > 0.5f) {
         const float thumbH = std::max(28.0f, viewH * (viewH / contentHeight));
@@ -7042,11 +7457,16 @@ HRESULT paintAboutToTarget(App& app, ID2D1RenderTarget* rt, float scale, float l
                          palette.shellBottom, palette.shellBottom, true);
     if (fonts.body) {
         const auto* hint = maxScroll > 0.5f
-            ? tr(app, L"滚轮浏览 · 点击任意处或按 Esc 关闭",
-                 L"Scroll to read · Click anywhere or press Esc to close")
-            : tr(app, L"点击任意处或按 Esc 关闭", L"Click anywhere or press Esc to close");
-        cp::drawTextPoint(rt, dwrite, fonts.body.Get(), hint, 28, logicalHeight - 28,
-                          palette.textSecondary);
+            ? tr(app, L"滚轮浏览 · 按 Esc 关闭", L"Scroll to read · Press Esc to close")
+            : tr(app, L"手动检查包含预览版 · 按 Esc 关闭", L"Manual checks include previews · Esc to close");
+        const auto link = aboutReleasesLink(logicalWidth, logicalHeight);
+        if (app.aboutFocus == AboutFocus::Releases)
+            cp::drawRoundedStroke(rt, RectF(link.X - 4, link.Y, link.Width + 8, link.Height),
+                                  6.0f, ink, 2.0f);
+        cp::drawText(rt, dwrite, fonts.body.Get(), hint, RectF(28, link.Y, link.X - 36, link.Height),
+                     palette.textSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        cp::drawText(rt, dwrite, fonts.body.Get(), L"GitHub Releases", link, ink,
+                     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -7082,6 +7502,145 @@ void clearHotkeyCapture(App& app) {
     app.capturingHotkeySlot = -1;
 }
 
+void toggleBackground(App& app, SettingsHitKind kind) {
+    if (kind == SettingsHitKind::SolidBackgroundToggle) {
+        app.solidBackground = !app.solidBackground;
+        if (app.solidBackground) app.coverBackdrop = false;
+    } else if (kind == SettingsHitKind::CoverBackdropToggle) {
+        app.coverBackdrop = !app.coverBackdrop;
+        if (app.coverBackdrop) app.solidBackground = false;
+    }
+}
+
+AssociationStatus readAssociations() {
+    WorkerComApartment apartment;
+    if (FAILED(apartment.status)) return {};
+    return crystune::defaults::queryAssociations(crystune::update::applicationPath());
+}
+
+bool showingAssociations(const App& app) {
+    return app.settingsHwnd && app.settingsTab == SettingsTab::General && !app.shuttingDown;
+}
+
+void requestAssociationQuery(App& app, AssociationStatus (*read)() = readAssociations) {
+    if (!showingAssociations(app)) return;
+    if (app.associations) {
+        app.associations.reset();
+        app.showAssociationDetails = false;
+        InvalidateRect(app.settingsHwnd, nullptr, FALSE);
+    }
+    // At most one Shell lookup in flight, even during rapid tab/activation
+    // changes. A lookup begun before returning from Windows may be stale.
+    if (app.associationQuery.valid()) {
+        app.refreshAssociationsAgain = true;
+        return;
+    }
+    try {
+        // No window references or blocking future destructor on UI shutdown.
+        std::packaged_task<AssociationStatus()> task(read);
+        auto result = task.get_future();
+        std::thread(std::move(task)).detach();
+        app.associationQuery = std::move(result);
+    } catch (...) {
+        app.associations.emplace();
+        InvalidateRect(app.settingsHwnd, nullptr, FALSE);
+    }
+}
+
+void consumeAssociationQuery(App& app, AssociationStatus (*read)() = readAssociations) {
+    auto& pending = app.associationQuery;
+    if (!pending.valid() || pending.wait_for(std::chrono::milliseconds(0)) !=
+                                std::future_status::ready) return;
+    AssociationStatus result;
+    try {
+        result = pending.get();
+    } catch (...) {}  // Failed lookups stay Unknown, distinct from no association.
+    const bool again = app.refreshAssociationsAgain;
+    app.refreshAssociationsAgain = false;
+    if (!showingAssociations(app)) return;
+    if (again) {
+        requestAssociationQuery(app, read);
+        return;
+    }
+    app.associations = result;
+    InvalidateRect(app.settingsHwnd, nullptr, FALSE);
+}
+
+bool registerDefaultPlayer(bool chinese) {
+    WorkerComApartment apartment;
+    const auto exe = crystune::update::applicationPath();
+    if (!crystune::defaults::registerPlayer(HKEY_CURRENT_USER, exe, chinese)) return false;
+    // The shell can be busy. Wait for the association cache refresh only on this worker.
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
+    return true;
+}
+
+void defaultPlayerError(const App& app, bool registered) {
+    const auto* message = registered
+        ? tr(app, L"无法打开系统设置。请在 Windows 设置的「应用 → 默认应用」中选择 Crystune。",
+             L"Open Windows Settings → Apps → Default apps and choose Crystune.")
+        : tr(app, L"无法登记 Crystune。请检查当前用户权限，并确保程序在路径不含 % 的本地文件夹中。",
+             L"Could not register Crystune. Check your permissions and use a local path without %.");
+    MessageBoxW(app.settingsHwnd, message, L"Crystune", MB_OK | MB_ICONWARNING);
+}
+
+void requestDefaultPlayer(App& app, bool (*prepare)(bool) = registerDefaultPlayer) {
+    if (app.shuttingDown || !app.settingsHwnd || app.defaultPlayerRequest.valid()) return;
+    try {
+        // Capture no window handles or App references. A portable folder might
+        // live on a disconnected drive, and the user can close Settings at any time.
+        std::packaged_task<bool(bool)> task(prepare);
+        auto result = task.get_future();
+        std::thread(std::move(task), app.language == UiLanguage::Chinese).detach();
+        app.defaultPlayerRequest = std::move(result);
+        app.showDefaultPlayerSettings = true;
+        InvalidateRect(app.settingsHwnd, nullptr, FALSE);
+        UpdateWindow(app.settingsHwnd);
+    } catch (...) {
+        defaultPlayerError(app, false);
+    }
+}
+
+void consumeDefaultPlayerRequest(App& app) {
+    auto& pending = app.defaultPlayerRequest;
+    if (!pending.valid() || pending.wait_for(std::chrono::milliseconds(0)) !=
+                                std::future_status::ready) return;
+    bool registered = false;
+    try {
+        registered = pending.get();
+    } catch (...) {}
+    const bool navigate = app.showDefaultPlayerSettings;
+    app.showDefaultPlayerSettings = false;
+    if (!app.settingsHwnd || app.shuttingDown) return;
+    InvalidateRect(app.settingsHwnd, nullptr, FALSE);
+    if (!navigate || app.settingsTab != SettingsTab::General) return;
+    // Re-registering a moved copy may have repaired existing paths, even
+    // if Windows Settings cannot launch. Activation will refresh again.
+    if (registered) requestAssociationQuery(app);
+    // Only Windows can apply the user's choice. A successful launch says
+    // nothing about the formats they will select in Settings.
+    if (!registered || !crystune::defaults::openSettings([&](const wchar_t* uri) {
+            SHELLEXECUTEINFOW info{sizeof(info)};
+            info.fMask = SEE_MASK_FLAG_NO_UI;
+            info.hwnd = app.settingsHwnd;
+            info.lpVerb = L"open";
+            info.lpFile = uri;
+            info.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&info) != FALSE;
+        })) {
+        defaultPlayerError(app, registered);
+    }
+}
+
+void setAssociationDetails(App& app, bool show) {
+    if (app.showAssociationDetails == show) return;
+    app.showAssociationDetails = show;
+    if (app.settingsHwnd) {
+        InvalidateRect(app.settingsHwnd, nullptr, FALSE);
+        UpdateWindow(app.settingsHwnd);
+    }
+}
+
 void applySettingsChoice(App& app, SettingsHit hit) {
     using namespace crystune::settings;
     switch (hit.kind) {
@@ -7091,7 +7650,14 @@ void applySettingsChoice(App& app, SettingsHit hit) {
         return;
     case SettingsHitKind::Tab:
         if (hit.action < kSettingsTabCount) {
+            app.showAssociationDetails = false;
             app.settingsTab = static_cast<SettingsTab>(hit.action);
+            if (app.settingsTab == SettingsTab::General) {
+                requestAssociationQuery(app);
+            } else {
+                app.showDefaultPlayerSettings = false;
+                app.associations.reset();
+            }
             app.settingsScroll = 0.0f;
             app.settingsHover = {};
             clearHotkeyCapture(app);
@@ -7102,6 +7668,16 @@ void applySettingsChoice(App& app, SettingsHit hit) {
     case SettingsHitKind::ResetHotkeys:
         applyDefaults(app.hotkeys);
         break;
+    case SettingsHitKind::DefaultPlayer:
+        app.showAssociationDetails = false;
+        requestDefaultPlayer(app);
+        return;
+    case SettingsHitKind::AssociationSummary:
+        if (app.associations) setAssociationDetails(app, !app.showAssociationDetails);
+        return;
+    case SettingsHitKind::DismissAssociations:
+        setAssociationDetails(app, false);
+        return;
     case SettingsHitKind::StartupCentered: app.startupCentered = true; break;
     case SettingsHitKind::StartupRemembered: app.startupCentered = false; break;
     case SettingsHitKind::Chinese:
@@ -7123,8 +7699,9 @@ void applySettingsChoice(App& app, SettingsHit hit) {
         if (app.coverBackdrop) return;
         app.theme = ThemeMode::System;
         break;
+    case SettingsHitKind::SolidBackgroundToggle:
     case SettingsHitKind::CoverBackdropToggle:
-        app.coverBackdrop = !app.coverBackdrop;
+        toggleBackground(app, hit.kind);
         break;
     case SettingsHitKind::CoverCard:
         app.coverStyle = CoverPresentation::Card;
@@ -7166,6 +7743,12 @@ void applySettingsChoice(App& app, SettingsHit hit) {
     case SettingsHitKind::EdgeSnapToggle:
         app.edgeSnap = !app.edgeSnap;
         break;
+    case SettingsHitKind::AutoCheckToggle:
+        app.updater.setAutoCheck(!app.updater.autoCheck, GetTickCount64());
+        break;
+    case SettingsHitKind::UpdateOnExitToggle:
+        app.updater.setOnExit(!app.updater.onExit, GetTickCount64());
+        break;
     case SettingsHitKind::NumberKeySeekToggle: app.numberKeySeek = !app.numberKeySeek; break;
     case SettingsHitKind::PrefetchNextToggle:
         app.prefetchNextTrack = !app.prefetchNextTrack;
@@ -7206,7 +7789,7 @@ void applySettingsChoice(App& app, SettingsHit hit) {
     const bool themeAppearanceChanged =
         hit.kind == SettingsHitKind::AppIcon ||
         hit.kind == SettingsHitKind::Cream || hit.kind == SettingsHitKind::Dark ||
-        hit.kind == SettingsHitKind::SystemTheme ||
+        hit.kind == SettingsHitKind::SystemTheme || hit.kind == SettingsHitKind::SolidBackgroundToggle ||
         hit.kind == SettingsHitKind::CoverBackdropToggle;
     if (themeAppearanceChanged) {
         applyAllWindowThemes(app);
@@ -7472,16 +8055,64 @@ LRESULT CALLBACK aboutWndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_LBUTTONDOWN:
+    case WM_MOUSEMOVE: {
+        const float scale = crystune::ui::scaleForDpi(GetDpiForWindow(hwnd));
+        const float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
+        const bool hover = aboutUpdateHit(x, y);
+        if (app->updateHover != hover) {
+            app->updateHover = hover;
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            if (hover) TrackMouseEvent(&track);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (aboutReleasesHit(x, y) || (hover && !app->updater.busy()))
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        app->updateHover = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        const float scale = crystune::ui::scaleForDpi(GetDpiForWindow(hwnd));
+        const float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
+        app->aboutFocus = AboutFocus::None;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (aboutUpdateHit(x, y)) activateUpdate(*app);
+        else if (aboutReleasesHit(x, y)) openReleases(*app);
+        else DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_KILLFOCUS:
+        app->aboutFocus = AboutFocus::None;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_KEYDOWN:
-        if (message == WM_KEYDOWN && wp != VK_ESCAPE && wp != VK_RETURN) return 0;
-        DestroyWindow(hwnd);
+        if (lp & (1LL << 30)) return 0;
+        if (wp == VK_TAB) {
+            const bool reverse = GetKeyState(VK_SHIFT) < 0;
+            const bool toUpdate = app->aboutFocus == AboutFocus::Releases ||
+                                  (app->aboutFocus == AboutFocus::None && !reverse);
+            app->aboutFocus = toUpdate && !app->updater.busy()
+                ? AboutFocus::Update : AboutFocus::Releases;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wp == VK_RETURN || wp == VK_SPACE) {
+            // Space is also Play/Pause. Require explicit keyboard focus and
+            // consume it once so checking cannot arm a subsequent install.
+            const auto focus = app->aboutFocus;
+            app->aboutFocus = AboutFocus::None;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (focus == AboutFocus::Update) activateUpdate(*app);
+            else if (focus == AboutFocus::Releases) openReleases(*app);
+        } else if (wp == VK_ESCAPE) DestroyWindow(hwnd);
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         if (app->aboutHwnd == hwnd) app->aboutHwnd = nullptr;
+        app->aboutFocus = AboutFocus::None;
+        app->updateHover = false;
         app->aboutScroll = 0.0f;
         app->device.releaseAboutTarget();
         return 0;
@@ -7518,6 +8149,10 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
     case WM_NCLBUTTONDBLCLK: return 0;
     case WM_NCACTIVATE:
         return IsIconic(hwnd) ? DefWindowProcW(hwnd, message, wp, lp) : TRUE;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) setAssociationDetails(*app, false);
+        else if (!HIWORD(wp)) requestAssociationQuery(*app);
+        return DefWindowProcW(hwnd, message, wp, lp);
     case WM_SYSCOMMAND:
         if ((wp & 0xFFF0) == SC_SIZE || (wp & 0xFFF0) == SC_MAXIMIZE) return 0;
         return DefWindowProcW(hwnd, message, wp, lp);
@@ -7604,11 +8239,16 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         const SettingsLayout layout =
             buildSettingsLayout(app->settingsTab, app->settingsScroll, viewW);
         const SettingsHit hover =
-            settingsHitTest(layout, GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale);
+            settingsHitTest(layout, GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale,
+                            app->showAssociationDetails);
         if (!settingsHitsEqual(hover, app->settingsHover)) {
             app->settingsHover = hover;
             ensureSettingsAnimTimer(*app);
         }
+        if (hover.kind == SettingsHitKind::DefaultPlayer)
+            SetCursor(LoadCursorW(nullptr, app->defaultPlayerRequest.valid() ? IDC_APPSTARTING : IDC_HAND));
+        if (hover.kind == SettingsHitKind::AssociationSummary)
+            SetCursor(LoadCursorW(nullptr, app->associations ? IDC_HAND : IDC_APPSTARTING));
         return 0;
     }
     case WM_MOUSELEAVE:
@@ -7625,7 +8265,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         const float y = GET_Y_LPARAM(lp) / scale;
         const SettingsLayout layout =
             buildSettingsLayout(app->settingsTab, app->settingsScroll, viewW);
-        const SettingsHit hit = settingsHitTest(layout, x, y);
+        const SettingsHit hit = settingsHitTest(layout, x, y, app->showAssociationDetails);
         if (hit.kind == SettingsHitKind::None &&
             (y < kSettingsHeaderH || x < kSettingsSidebarW)) {
             ReleaseCapture();
@@ -7639,6 +8279,10 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_KEYDOWN: {
+        if (wp == VK_ESCAPE && app->showAssociationDetails) {
+            setAssociationDetails(*app, false);
+            return 0;
+        }
         if (app->capturingHotkeyAction >= 0 &&
             app->capturingHotkeyAction <
                 static_cast<int>(crystune::settings::HotkeyAction::Count) &&
@@ -7678,6 +8322,9 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         return 0;
     case WM_DESTROY:
         endWindowDragSnap(app->settingsDragSnap);
+        app->showDefaultPlayerSettings = false;
+        app->showAssociationDetails = false;
+        app->associations.reset();
         app->device.releaseSettingsTarget();
         if (app->settingsAnim.timerActive) {
             KillTimer(hwnd, kSettingsAnimTimer);
@@ -8169,8 +8816,8 @@ void activate(App& app, Hit hit, float x, float y) {
         togglePlayPause(app);
         return;
     case Hit::Shuffle: {
-        app.order.setShuffled(!app.order.shuffled());
         invalidatePrefetch(app);
+        app.order.setShuffled(!app.order.shuffled());
         ensureCurrentVisible(app);
         markSettingsDirty(app);
         ensureAnimTimer(app);
@@ -8179,10 +8826,10 @@ void activate(App& app, Hit hit, float x, float y) {
         return;
     }
     case Hit::Repeat:
+        invalidatePrefetch(app);
         app.repeat = app.repeat == RepeatMode::Off ? RepeatMode::All
                    : app.repeat == RepeatMode::All ? RepeatMode::One
                                                    : RepeatMode::Off;
-        invalidatePrefetch(app);
         markSettingsDirty(app);
         ensureAnimTimer(app);
         invalidateUi(app, crystune::paint::Repaint::Scene | crystune::paint::Repaint::Progress,
@@ -8689,8 +9336,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                                  L"The playlist is still being exported. Quit before it finishes?"),
                         L"Crystune", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
             app->forceQuit = false;
+            app->updater.cancelRestart();
             return 0;
         }
+        app->confirmedExit = true;
         DestroyWindow(hwnd);
         return 0;
     case WM_KEYDOWN:
@@ -8834,11 +9483,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         updateTaskbar(*app);
         return 0;
     case WM_TIMER:
+        if (wp == kUpdateTimer) {
+            if (!app->shuttingDown && app->updater.tick(GetTickCount64())) {
+                if (app->aboutFocus == AboutFocus::Update) app->aboutFocus = AboutFocus::None;
+                if (app->aboutHwnd) InvalidateRect(app->aboutHwnd, nullptr, FALSE);
+                if (app->updater.restartRequested()) requestAppQuit(*app);
+            }
+            return 0;
+        }
         if (wp == kAnimTimer) {
             tickAnimations(*app);
             return 0;
         }
         if (wp == kUiTimer) {
+            if (app->associationQuery.valid()) consumeAssociationQuery(*app);
+            if (app->defaultPlayerRequest.valid()) {
+                consumeDefaultPlayerRequest(*app);
+                if (app->shuttingDown) return 0;
+            }
             consumePlaylistLoad(*app);
             consumeRecentPlaylists(*app);
             if (app->shuttingDown) return 0;
@@ -8857,6 +9519,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 !app->playlist.empty()) {
                 const uint64_t now = GetTickCount64();
                 if (now >= app->nextDeviceRetryTick) {
+                    invalidatePrefetch(*app);
                     const uint64_t resumeAt = app->lastPosition == UINT64_MAX
                         ? app->player.positionMs()
                         : app->lastPosition;
@@ -8869,11 +9532,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             } else if (state == WasapiPlayer::State::Error) {
                 handleSourceFailure(*app);
             }
+            if (state == WasapiPlayer::State::Playing && !app->playlist.empty() &&
+                currentItem(*app).cue) advanceContiguousCue(*app);
+            if (state == WasapiPlayer::State::Ended) syncHandoff(*app);
             const PlaylistItem* item = app->playlist.empty() ? nullptr : &currentItem(*app);
             const bool cueSegmentEnded =
                 item && state == WasapiPlayer::State::Playing && !app->player.seekPending() &&
                 item->endMs > item->startMs && app->player.positionMs() >= item->endMs;
-            if ((state == WasapiPlayer::State::Ended || cueSegmentEnded) && !app->handledEnd) {
+            if ((state == WasapiPlayer::State::Ended || cueSegmentEnded) &&
+                !app->handledEnd && !app->playFlushPosted) {
                 app->handledEnd = true;
                 if (app->repeat == RepeatMode::One) {
                     playCurrent(*app);
@@ -8921,6 +9588,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         endWindowDragSnap(app->mainDragSnap);
         KillTimer(hwnd, kUiTimer);
+        KillTimer(hwnd, kUpdateTimer);
         if (app->animTimerActive) {
             KillTimer(hwnd, kAnimTimer);
             app->animTimerActive = false;
@@ -9079,11 +9747,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     app.savedQueuePath = lastPlaylistPath();
     loadStartupPlaylist(app, std::move(startupFiles));
-
+    SetTimer(hwnd, kUpdateTimer, 400, nullptr);
+    app.updater.tick(GetTickCount64());
+    // A live message loop alone is insufficient. Do not retire the previous
+    // version until Direct2D has successfully presented the player window.
+    bool startupConfirmed = false;
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
+        if (!startupConfirmed && app.firstFramePresented && !app.shuttingDown && IsWindow(hwnd)) {
+            startupConfirmed = true;
+            app.updater.confirmWindowReady();
+        }
     }
     releaseAppIcons(app);
     app.taskbar.Reset();
@@ -9093,5 +9769,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     app.paintResources.reset();
     app.settingsPaintResources.reset();
     app.device.releaseAll();
+    if (app.confirmedExit) {
+        using crystune::update::InstallStatus;
+        const auto result = app.updater.finish();
+        if (!result) {
+            std::wstring warning;
+            if (result.status == InstallStatus::RolledBack) {
+                warning = tr(app, L"更新未完成，已恢复原版 Crystune。",
+                                  L"Update failed. The previous version of Crystune was restored.");
+            } else if (result.status == InstallStatus::RecoveryNeeded && !result.backup.empty()) {
+                warning = tr(app, L"未能确认更新或恢复旧版。请退出所有 Crystune 进程，移走当前的 Crystune.exe，再将以下备份重命名为 Crystune.exe。也可从 GitHub 下载完整包并解压到新目录。\n\n",
+                                  L"Could not confirm the update or restore the previous version. Quit all Crystune instances, move the current Crystune.exe aside and rename this backup to Crystune.exe. Alternatively, extract a fresh GitHub release into a new folder.\n\n");
+                warning += result.backup.native();
+            } else {
+                warning = tr(app, L"无法完成更新。请检查目录权限，或从 GitHub 下载完整包。",
+                                  L"Could not complete the update. Check folder permissions or download the full ZIP from GitHub.");
+            }
+            MessageBoxW(nullptr, warning.c_str(), L"Crystune", MB_OK | MB_ICONWARNING);
+        }
+    }
     return static_cast<int>(message.wParam);
 }

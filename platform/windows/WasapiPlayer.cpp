@@ -35,6 +35,11 @@
 
 using Microsoft::WRL::ComPtr;
 
+#ifdef CRYSTUNE_AUDIO_TEST
+extern bool testShellLookup(WasapiPlayer::Metadata&);
+extern void testRenderedFrames(const float*, uint32_t, uint16_t);
+#endif
+
 namespace {
 std::string fixedString(const char* value, size_t capacity) {
     const char* end = std::find(value, value + capacity, '\0');
@@ -102,20 +107,22 @@ WasapiPlayer::Artwork readArtwork(player_handle* core, uint64_t size) {
     return bytes;
 }
 
+bool isRemotePath(const std::wstring& path) {
+    if (path.starts_with(L"\\\\")) return true;
+    if (path.size() < 2 || path[1] != L':') return false;
+    const wchar_t root[] = {static_cast<wchar_t>(towupper(path[0])), L':', L'\\', L'\0'};
+    const UINT type = GetDriveTypeW(root);
+    return type == DRIVE_REMOTE || type == DRIVE_UNKNOWN || type == DRIVE_NO_ROOT_DIR;
+}
+
 void fillShellMetadata(const std::string& pathUtf8, WasapiPlayer::Metadata& metadata) {
+#ifdef CRYSTUNE_AUDIO_TEST
+    if (testShellLookup(metadata)) return;
+#endif
     const std::wstring path = wideFromUtf8(pathUtf8);
-    if (path.empty()) return;
     // Shell property handlers can marshal back to the UI thread and stall the
     // whole window when the path is on a slow or offline network share.
-    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') return;
-    if (path.size() >= 2 && path[1] == L':') {
-        const wchar_t root[] = {static_cast<wchar_t>(towupper(path[0])), L':', L'\\', L'\0'};
-        const UINT driveType = GetDriveTypeW(root);
-        if (driveType == DRIVE_REMOTE || driveType == DRIVE_UNKNOWN ||
-            driveType == DRIVE_NO_ROOT_DIR) {
-            return;
-        }
-    }
+    if (path.empty() || isRemotePath(path)) return;
     ComPtr<IPropertyStore> store;
     if (FAILED(SHGetPropertyStoreFromParsingName(path.c_str(), nullptr, GPS_DEFAULT,
                                                  IID_PPV_ARGS(&store)))) {
@@ -135,6 +142,76 @@ void fillShellMetadata(const std::string& pathUtf8, WasapiPlayer::Metadata& meta
             std::min<uint32_t>(propertyUInt32(store.Get(), PKEY_Media_Year), 9999));
     }
 }
+
+// Only the thread owning the decoder can access these buffers.
+void readCoreDetails(player_handle* core, WasapiPlayer::Metadata& metadata,
+                     std::vector<WasapiPlayer::Chapter>& chapters) {
+    player_metadata rawMetadata{};
+    if (player_core_metadata(core, &rawMetadata) == 0) {
+        metadata.title = fixedString(rawMetadata.title, std::size(rawMetadata.title));
+        metadata.artist = fixedString(rawMetadata.artist, std::size(rawMetadata.artist));
+        metadata.album = fixedString(rawMetadata.album, std::size(rawMetadata.album));
+        metadata.genre = fixedString(rawMetadata.genre, std::size(rawMetadata.genre));
+        metadata.artworkMediaType = fixedString(
+            rawMetadata.artwork_media_type, std::size(rawMetadata.artwork_media_type));
+        metadata.trackNumber = rawMetadata.track_number;
+        metadata.trackTotal = rawMetadata.track_total;
+        metadata.discNumber = rawMetadata.disc_number;
+        metadata.discTotal = rawMetadata.disc_total;
+        metadata.year = rawMetadata.year;
+        metadata.artwork = readArtwork(core, rawMetadata.artwork_size);
+    }
+
+    const int32_t chapterCount = player_core_chapter_count(core);
+    if (chapterCount > 0 && chapterCount <= 4096) {
+        chapters.resize(static_cast<size_t>(chapterCount));
+        std::vector<player_chapter> raw(static_cast<size_t>(chapterCount));
+        if (player_core_chapters_copy(core, raw.data(),
+                                      static_cast<uint32_t>(raw.size())) == chapterCount) {
+            for (size_t i = 0; i < raw.size(); ++i) {
+                chapters[i].startMs = raw[i].start_ms;
+                chapters[i].endMs = raw[i].end_ms;
+                chapters[i].title = fixedString(raw[i].title, std::size(raw[i].title));
+            }
+        } else {
+            chapters.clear();
+        }
+    }
+}
+
+// Nonessential file-system work and large buffer destruction do not belong
+// on the audio thread. The work pool takes ownership on successful submission.
+template<class Task>
+void background(Task task) noexcept {
+    auto* job = new (std::nothrow) Task(std::move(task));
+    if (!job) return;
+    if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void* context) {
+            std::unique_ptr<Task> run(static_cast<Task*>(context));
+            try { (*run)(); } catch (...) {}
+        }, job, nullptr)) delete job;
+}
+
+void releaseHead(std::vector<float>& samples) {
+    if (samples.capacity() >= 16 * 1024) {
+        background([retired = std::move(samples)] {});
+    }
+    std::vector<float>().swap(samples);
+}
+
+std::atomic<uint64_t> nextRevision{1};
+
+// Limit decoded PCM by time and bytes. A network source gets extra time
+// to resume reading without allowing high channel counts to exhaust RAM.
+constexpr size_t primeFrames(uint32_t rate, uint16_t channels, uint64_t ms, bool remote) {
+    const auto budget = (remote ? 8u : 2u) * 1024 * 1024;
+    ms = std::min<uint64_t>(ms, remote ? 10'000 : 2'000);
+    return channels ? std::min<size_t>((rate * ms + 999) / 1000,
+                                       budget / sizeof(float) / channels) : 0;
+}
+static_assert(primeFrames(44'100, 2, 10'000, false) == 88'200);
+static_assert(primeFrames(44'100, 2, 15'000, true) == 441'000);
+static_assert(primeFrames(384'000, 8, 10'000, false) == 65'536);
+static_assert(primeFrames(384'000, 8, 10'000, true) == 262'144);
 
 DWORD channelMaskFor(uint16_t channels) noexcept {
     switch (channels) {
@@ -337,7 +414,7 @@ void WasapiPlayer::WarmOpen::reset() noexcept {
     channels = 0;
     durationMs = 0;
     originMs = 0;
-    headPcm.clear();
+    std::vector<float>().swap(headPcm);
     headFrames = 0;
 }
 
@@ -369,76 +446,33 @@ bool WasapiPlayer::prepareWarmOpen(const std::string& pathUtf8, uint64_t originM
     }
     if (cancelled()) return false;
 
-    std::vector<float> probe(static_cast<size_t>(info.channels) * 16);
-    const int32_t probeFrames = player_core_read_f32(core, probe.data(), 16);
-    if (probeFrames < 0) {
-        return false;
+    // Duration is in whole milliseconds. Allow one more for a partial tail.
+    if (info.duration_ms > originMs && info.duration_ms - originMs < maxPrimeMs) {
+        maxPrimeMs = info.duration_ms - originMs + 1;
     }
+    const bool remote = isRemotePath(wideFromUtf8(pathUtf8));
+    const size_t target = primeFrames(info.sample_rate, info.channels, maxPrimeMs, remote);
+    // Decode directly into the final allocation. A partial read is normal
+    // at a packet boundary. Keep the decoder exactly after the primed PCM.
+    std::vector<float> head(target * info.channels);
+    size_t gotFrames = 0;
+    while (gotFrames < target) {
+        if (cancelled()) return false;
+        const uint32_t want = static_cast<uint32_t>(std::min<size_t>(4096, target - gotFrames));
+        const int32_t n = player_core_read_f32(core, head.data() + gotFrames * info.channels, want);
+        if (n < 0) return false;
+        if (n == 0) break;
+        gotFrames += static_cast<size_t>(n);
+    }
+    if (!gotFrames) return false;
+    head.resize(gotFrames * info.channels);
     if (cancelled()) return false;
 
-    player_metadata rawMetadata{};
     Metadata metadata;
-    if (player_core_metadata(core, &rawMetadata) == 0) {
-        metadata.title = fixedString(rawMetadata.title, std::size(rawMetadata.title));
-        metadata.artist = fixedString(rawMetadata.artist, std::size(rawMetadata.artist));
-        metadata.album = fixedString(rawMetadata.album, std::size(rawMetadata.album));
-        metadata.genre = fixedString(rawMetadata.genre, std::size(rawMetadata.genre));
-        metadata.artworkMediaType = fixedString(
-            rawMetadata.artwork_media_type, std::size(rawMetadata.artwork_media_type));
-        metadata.trackNumber = rawMetadata.track_number;
-        metadata.trackTotal = rawMetadata.track_total;
-        metadata.discNumber = rawMetadata.disc_number;
-        metadata.discTotal = rawMetadata.disc_total;
-        metadata.year = rawMetadata.year;
-        metadata.artwork = readArtwork(core, rawMetadata.artwork_size);
-    }
-    fillShellMetadata(pathUtf8, metadata);
-
     std::vector<Chapter> chapters;
-    const int32_t chapterCount = player_core_chapter_count(core);
-    if (chapterCount > 0 && chapterCount <= 4096) {
-        chapters.resize(static_cast<size_t>(chapterCount));
-        std::vector<player_chapter> raw(static_cast<size_t>(chapterCount));
-        if (player_core_chapters_copy(core, raw.data(),
-                                      static_cast<uint32_t>(raw.size())) == chapterCount) {
-            for (size_t i = 0; i < raw.size(); ++i) {
-                chapters[i].startMs = raw[i].start_ms;
-                chapters[i].endMs = raw[i].end_ms;
-                chapters[i].title = fixedString(raw[i].title, std::size(raw[i].title));
-            }
-        } else {
-            chapters.clear();
-        }
-    }
+    readCoreDetails(core, metadata, chapters);
 
-    const uint64_t primeBudget = maxPrimeMs;
-    const uint64_t targetFrames =
-        (static_cast<uint64_t>(info.sample_rate) * primeBudget + 999) / 1000;
-    std::vector<float> head;
-    head.reserve(static_cast<size_t>(std::min<uint64_t>(targetFrames, 48000 * 12)) *
-                 info.channels);
-    uint64_t gotFrames = 0;
-    if (probeFrames > 0) {
-        const size_t probeSamples = static_cast<size_t>(probeFrames) * info.channels;
-        head.insert(head.end(), probe.begin(), probe.begin() + probeSamples);
-        gotFrames = static_cast<uint64_t>(probeFrames);
-    }
-    std::vector<float> chunk(static_cast<size_t>(info.channels) * 4096);
-    while (gotFrames < targetFrames) {
-        if (cancelled()) {
-            return false;
-        }
-        const uint32_t want = static_cast<uint32_t>(
-            std::min<uint64_t>(4096, targetFrames - gotFrames));
-        const int32_t n = player_core_read_f32(core, chunk.data(), want);
-        if (n < 0) {
-            return false;
-        }
-        if (n == 0) break;
-        head.insert(head.end(), chunk.begin(),
-                    chunk.begin() + static_cast<size_t>(n) * info.channels);
-        gotFrames += static_cast<uint64_t>(n);
-    }
+    if (cancelled()) return false;
 
     out.core = coreGuard.release();
     out.metadata = std::move(metadata);
@@ -471,6 +505,66 @@ struct WasapiPlayer::Session {
     Metadata metadata_;
     std::vector<Chapter> chapters_;
     std::atomic<uint64_t> metadataRevision_{0};
+
+    // One prepared successor. The UI can change the queue right up to the
+    // audible boundary. Never perform file I/O with this mutex held.
+    std::mutex nextMutex;
+    bool acceptsNext = false;
+    uint64_t nextId = 0;
+    std::string nextPath;
+    WarmOpen next;
+    uint32_t previewFrames = 0;
+    bool flushPreview = false;
+    std::atomic<uint64_t> transitioned{0};
+
+    void publish(Metadata tags, std::vector<Chapter> chapters, uint64_t handoff = 0,
+                 WarmOpen* retired = nullptr) {
+        std::scoped_lock lock(metadataMutex_);
+        if (retired) {
+            // A large cover or chapter list must not be destroyed while
+            // holding the playback or metadata locks at the boundary.
+            retired->metadata = std::move(metadata_);
+            retired->chapters = std::move(chapters_);
+        }
+        metadata_ = std::move(tags);
+        chapters_ = std::move(chapters);
+        if (handoff) transitioned.store(handoff, std::memory_order_release);
+        metadataRevision_.store(nextRevision.fetch_add(1), std::memory_order_release);
+    }
+
+    // Shell handlers can block independently of audio. A delayed result
+    // must match both the active session and the exact track revision.
+    static void completeTags(const std::shared_ptr<Session>& session, const std::string& path) {
+        const auto revision = session->metadataRevision_.load();
+        background([weak = std::weak_ptr(session), revision, path] {
+            auto active = weak.lock();
+            if (!active || active->cancelled || active->metadataRevision_ != revision) return;
+            Metadata tags;
+            {
+                std::scoped_lock lock(active->metadataMutex_);
+                tags = active->metadata_;
+                tags.artwork.reset(); // A blocked Shell call must not pin a retired cover.
+            }
+            active.reset();
+            if (!tags.title.empty() && !tags.artist.empty() && !tags.album.empty() &&
+                !tags.genre.empty() && tags.trackNumber && tags.year) return;
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (FAILED(hr)) return;
+            struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+            fillShellMetadata(path, tags);
+            active = weak.lock();
+            if (!active) return;
+            std::scoped_lock lock(active->metadataMutex_);
+            if (active->cancelled || active->metadataRevision_ != revision) return;
+            const auto& old = active->metadata_;
+            if (old.title == tags.title && old.artist == tags.artist && old.album == tags.album &&
+                old.genre == tags.genre && old.trackNumber == tags.trackNumber && old.year == tags.year)
+                return;
+            tags.artwork = old.artwork;
+            active->metadata_ = std::move(tags);
+            active->metadataRevision_.store(nextRevision.fetch_add(1), std::memory_order_release);
+        });
+    }
 
     ~Session() {
         if (controlEvent_) CloseHandle(controlEvent_);
@@ -580,7 +674,7 @@ bool WasapiPlayer::start(std::string pathUtf8, WarmOpen* warm) {
     try { next = std::make_shared<Session>(); }
     catch (...) { return false; }
     next->volume_.store(volume_.load(std::memory_order_acquire));
-    next->metadataRevision_.store(nextRevision_.fetch_add(2));
+    next->metadataRevision_.store(nextRevision.fetch_add(1));
     const auto previous = session_.exchange(next);
     if (previous) previous->cancel();
     if (!next->stopEvent_ || !next->controlEvent_) {
@@ -602,6 +696,42 @@ bool WasapiPlayer::start(std::string pathUtf8, WarmOpen* warm) {
     return true;
 }
 
+bool WasapiPlayer::queueNext(uint64_t id, std::string path, WarmOpen& warm) {
+    const auto session = session_.load();
+    if (!session || !id || path.empty() || !warm.usable() || warm.originMs ||
+        !warm.headFrames || warm.headPcm.size() != size_t(warm.headFrames) * warm.channels ||
+        warm.channels != session->channels_ || warm.sampleRate != session->sampleRate_) return false;
+    std::scoped_lock lock(session->nextMutex);
+    const auto state = session->state_.load();
+    if (session->cancelled || !session->acceptsNext || session->nextId || session->transitioned == id ||
+        (state != State::Playing && state != State::Paused)) return false;
+    session->nextId = id;
+    session->nextPath = std::move(path);
+    session->next = std::move(warm);
+    return true;
+}
+
+uint64_t WasapiPlayer::withdrawNext(WarmOpen& warm) {
+    const auto session = session_.load();
+    if (!session) return 0;
+    std::scoped_lock lock(session->nextMutex);
+    if (session->nextId) {
+        warm = std::move(session->next);
+        session->nextId = 0;
+        if (session->previewFrames) {
+            session->previewFrames = 0;
+            session->flushPreview = true;
+            SetEvent(session->controlEvent_);
+        }
+    }
+    return session->transitioned.load();
+}
+
+uint64_t WasapiPlayer::transitionId() const noexcept {
+    const auto session = session_.load();
+    return session ? session->transitioned.load(std::memory_order_acquire) : 0;
+}
+
 void WasapiPlayer::stop() {
     const auto session = session_.load();
     if (session) session->cancel();
@@ -616,8 +746,13 @@ void WasapiPlayer::setPaused(bool paused) {
 
 bool WasapiPlayer::seek(uint64_t positionMs) {
     const auto session = session_.load();
-    if (!session || session->cancelled.load(std::memory_order_acquire) ||
-        !session->seeks_.submit(positionMs)) return false;
+    if (!session) return false;
+    {
+        // Order the request with the last pending-seek check at handoff.
+        // The worker never holds this mutex while decoding or seeking.
+        std::scoped_lock lock(session->nextMutex);
+        if (session->cancelled || !session->seeks_.submit(positionMs)) return false;
+    }
     SetEvent(session->controlEvent_);
     return true;
 }
@@ -675,7 +810,8 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
         Metadata nextMetadata;
         std::vector<Chapter> nextChapters;
 
-        if (warm.usable()) {
+        const bool preloaded = warm.usable();
+        if (preloaded) {
             core = warm.core;
             warm.core = nullptr;
             info.sample_rate = warm.sampleRate;
@@ -732,64 +868,11 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
                 info.sample_rate = mfDecoder.sampleRate();
                 info.duration_ms = mfDecoder.durationMs();
             }
-            if (abandoned()) return S_FALSE;
-            if (info.channels == 0 || info.channels > 8 || info.sample_rate == 0 ||
-                info.sample_rate > 384000) return E_INVALIDARG;
-
-            player_metadata rawMetadata{};
-            if (core && player_core_metadata(core, &rawMetadata) == 0) {
-                nextMetadata.title = fixedString(rawMetadata.title, std::size(rawMetadata.title));
-                nextMetadata.artist = fixedString(rawMetadata.artist, std::size(rawMetadata.artist));
-                nextMetadata.album = fixedString(rawMetadata.album, std::size(rawMetadata.album));
-                nextMetadata.genre = fixedString(rawMetadata.genre, std::size(rawMetadata.genre));
-                nextMetadata.artworkMediaType = fixedString(
-                    rawMetadata.artwork_media_type, std::size(rawMetadata.artwork_media_type));
-                nextMetadata.trackNumber = rawMetadata.track_number;
-                nextMetadata.trackTotal = rawMetadata.track_total;
-                nextMetadata.discNumber = rawMetadata.disc_number;
-                nextMetadata.discTotal = rawMetadata.disc_total;
-                nextMetadata.year = rawMetadata.year;
-                nextMetadata.artwork = readArtwork(core, rawMetadata.artwork_size);
-            }
-            if (!abandoned()) {
-                fillShellMetadata(pathUtf8, nextMetadata);
-                if (core) {
-                    const int32_t count = player_core_chapter_count(core);
-                    if (count > 0 && count <= 4096) {
-                        nextChapters.resize(static_cast<size_t>(count));
-                        std::vector<player_chapter> raw(static_cast<size_t>(count));
-                        if (player_core_chapters_copy(core, raw.data(),
-                                                      static_cast<uint32_t>(raw.size())) == count) {
-                            for (size_t i = 0; i < raw.size(); ++i) {
-                                nextChapters[i].startMs = raw[i].start_ms;
-                                nextChapters[i].endMs = raw[i].end_ms;
-                                nextChapters[i].title =
-                                    fixedString(raw[i].title, std::size(raw[i].title));
-                            }
-                        } else {
-                            nextChapters.clear();
-                        }
-                    }
-                }
-            }
         }
 
         if (abandoned()) return S_FALSE;
         if (info.channels == 0 || info.channels > 8 || info.sample_rate == 0 ||
             info.sample_rate > 384000) return E_INVALIDARG;
-        session->durationMs_.store(info.duration_ms, std::memory_order_release);
-        session->sampleRate_.store(info.sample_rate, std::memory_order_release);
-        session->channels_.store(info.channels, std::memory_order_release);
-        if (!abandoned()) {
-            {
-                std::scoped_lock lock(session->metadataMutex_);
-                session->metadata_ = std::move(nextMetadata);
-                session->chapters_ = std::move(nextChapters);
-            }
-            session->metadataRevision_.fetch_add(1, std::memory_order_release);
-        }
-        if (abandoned()) return S_FALSE;
-
         sourceFailure = false;
         ComPtr<IMMDeviceEnumerator> enumerator;
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
@@ -851,7 +934,7 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
                     headFrameOffset += take;
                     total += take;
                     if (headFrameOffset * headChannels >= headPcm.size()) {
-                        headPcm.clear();
+                        releaseHead(headPcm);
                         headFrameOffset = 0;
                     }
                     continue;
@@ -869,57 +952,112 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
             return static_cast<int32_t>(total);
         };
 
+        // Count only PCM actually submitted to WASAPI. The next decoder
+        // stays untouched while we copy the beginning of its primed segment
+        // into any space after this track, including a partial final buffer.
         const auto submit = [&](UINT32 requested, bool initial = false) -> HRESULT {
             if (abandoned()) return S_FALSE;
-            BYTE* output = nullptr;
-            const int32_t frames = decodeUpTo(requested);
-            // A valid header with no decodable frames must consume the same
-            // retry budget as an open failure. Later zero reads are normal EOF.
-            if (frames < 0 || (initial && frames == 0)) {
+            const int32_t count = eof ? 0 : decodeUpTo(requested);
+            if (count < 0 || (initial && count == 0)) {
                 sourceFailure = true;
                 return E_FAIL;
             }
-            if (abandoned()) return S_FALSE;
-            HRESULT submitHr = renderClient->GetBuffer(requested, &output);
-            if (FAILED(submitHr)) return submitHr;
-            const size_t samples = static_cast<size_t>(frames) * info.channels;
-            const float gain = session->volume_.load(std::memory_order_acquire);
-            if (gain != 1.0f) {
-                for (size_t i = 0; i < samples; ++i) decoded[i] *= gain;
+            UINT32 frames = static_cast<UINT32>(count);
+            if (eof && frames < requested) {
+                std::scoped_lock lock(session->nextMutex);
+                const auto& next = session->next;
+                auto& preview = session->previewFrames;
+                if (session->nextId && !session->flushPreview && !session->seeks_.pending() &&
+                    preview < next.headFrames) {
+                    const auto take = std::min<UINT32>(requested - frames, next.headFrames - preview);
+                    std::memcpy(decoded.data() + size_t(frames) * info.channels,
+                                next.headPcm.data() + size_t(preview) * info.channels,
+                                size_t(take) * info.channels * sizeof(float));
+                    preview += take;
+                    frames += take;
+                }
             }
-            std::memcpy(output, decoded.data(), samples * sizeof(float));
-            std::memset(reinterpret_cast<float*>(output) + samples, 0,
-                        (static_cast<size_t>(requested) * info.channels - samples) * sizeof(float));
-            return renderClient->ReleaseBuffer(
-                requested, frames == 0 ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+            if (abandoned()) return S_FALSE;
+            if (!frames) return S_OK;
+#ifdef CRYSTUNE_AUDIO_TEST
+            testRenderedFrames(decoded.data(), frames, info.channels);
+#endif
+            const size_t samples = size_t(frames) * info.channels;
+            const float gain = session->volume_.load(std::memory_order_acquire);
+            BYTE* output = nullptr;
+            HRESULT submitHr = renderClient->GetBuffer(frames, &output);
+            if (FAILED(submitHr)) return submitHr;
+            if (gain == 1.0f) {
+                std::memcpy(output, decoded.data(), samples * sizeof(float));
+            } else if (gain != 0.0f) {
+                // Combine volume and the final copy into a single pass.
+                auto* dst = reinterpret_cast<float*>(output);
+                for (size_t i = 0; i < samples; ++i) dst[i] = decoded[i] * gain;
+            }
+            return renderClient->ReleaseBuffer(frames, gain == 0.0f ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
         };
 
-        const auto updatePosition = [&]() {
+        // The device buffer may straddle two tracks. Commit only once the
+        // old tail has played, so a late seek still targets the old file.
+        const auto updatePosition = [&](UINT32 padding) {
+            if (eof) {
+                WarmOpen old;
+                bool changed = false;
+                {
+                    std::scoped_lock lock(session->nextMutex);
+                    const auto preview = session->previewFrames;
+                    if (preview && padding <= preview && !session->seeks_.pending()) {
+                        auto& next = session->next;
+                        old.core = core;
+                        core = std::exchange(next.core, nullptr);
+                        old.headPcm = std::move(headPcm);
+                        headPcm = std::move(next.headPcm);
+                        headFrameOffset = preview;
+                        headChannels = info.channels;
+                        headOriginMs = 0;
+                        if (headFrameOffset == next.headFrames) {
+                            releaseHead(headPcm);
+                            headFrameOffset = 0;
+                        }
+                        info.duration_ms = next.durationMs;
+                        pathUtf8 = std::move(session->nextPath);
+                        eof = false;
+                        session->durationMs_ = info.duration_ms;
+                        session->positionMs_ = uint64_t(preview - padding) * 1000 / info.sample_rate;
+                        session->publish(std::move(next.metadata), std::move(next.chapters),
+                                         std::exchange(session->nextId, 0), &old);
+                        session->previewFrames = 0;
+                        changed = true;
+                    } else {
+                        // Queued samples of the next track do not count as
+                        // outstanding frames of the current track.
+                        padding -= std::min<UINT32>(padding, preview);
+                    }
+                }
+                if (changed) {
+                    background([retired = std::move(old)] {});
+                    Session::completeTags(session, pathUtf8);
+                }
+            }
             uint64_t decodedMs = 0;
-            // Primed head leaves the decoder already ~10s ahead; while draining it, report
-            // playback from origin + consumed head frames instead of core position.
-            if (!headPcm.empty() && headChannels == info.channels && info.sample_rate > 0) {
-                decodedMs = headOriginMs +
-                            static_cast<uint64_t>(headFrameOffset) * 1000ull /
-                                info.sample_rate;
+            if (!headPcm.empty()) {
+                decodedMs = headOriginMs + uint64_t(headFrameOffset) * 1000 / info.sample_rate;
             } else if (usingMfDecoder) {
                 decodedMs = mfDecoder.positionMs();
             } else if (player_core_position_ms(core, &decodedMs) < 0) {
                 return;
             }
-            UINT32 padding = 0;
-            if (FAILED(audioClient->GetCurrentPadding(&padding))) return;
-            const uint64_t queuedMs = static_cast<uint64_t>(padding) * 1000 / info.sample_rate;
-            const uint64_t floor = (!headPcm.empty()) ? headOriginMs : 0;
+            const uint64_t queuedMs = uint64_t(padding) * 1000 / info.sample_rate;
+            const uint64_t floor = !headPcm.empty() ? headOriginMs : 0;
             session->positionMs_.store(decodedMs > queuedMs + floor ? decodedMs - queuedMs : floor,
-                              std::memory_order_release);
+                                       std::memory_order_release);
         };
 
         hr = submit(bufferFrames, true);
         if (FAILED(hr)) return hr;
         if (abandoned()) return S_FALSE;
 
-        const auto applyPause = [&]() -> HRESULT {
+        const auto applyPause = [&](bool publishState = true) -> HRESULT {
             if (abandoned()) return S_FALSE;
             const bool shouldPause = session->pauseRequested_.load(std::memory_order_acquire);
             if (shouldPause && audioStarted) {
@@ -931,9 +1069,9 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
                 if (FAILED(hr)) return hr;
                 audioStarted = true;
             }
-            if (!abandoned()) {
+            if (publishState && !abandoned()) {
                 session->state_.store(shouldPause ? State::Paused : State::Playing,
-                             std::memory_order_release);
+                                      std::memory_order_release);
             }
             return S_OK;
         };
@@ -947,7 +1085,12 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
                 SeekRequests::Request current;
                 ~SeekPendingGuard() { requests.complete(current); }
             } clearPending{session->seeks_, *request};
-            headPcm.clear();
+            {
+                std::scoped_lock lock(session->nextMutex);
+                session->previewFrames = 0;
+                session->flushPreview = false;
+            }
+            releaseHead(headPcm);
             headFrameOffset = 0;
             uint64_t target = requested;
             if (info.duration_ms > 0) {
@@ -1002,8 +1145,23 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
 
         hr = applySeek();
         if (FAILED(hr)) return hr;
-        hr = applyPause();
+        hr = applyPause(false);
         if (FAILED(hr)) return hr;
+        if (abandoned()) return S_FALSE;
+        if (!preloaded && core) readCoreDetails(core, nextMetadata, nextChapters);
+        if (abandoned()) return S_FALSE;
+        session->durationMs_.store(info.duration_ms, std::memory_order_release);
+        session->channels_.store(info.channels, std::memory_order_release);
+        session->sampleRate_.store(info.sample_rate, std::memory_order_release);
+        session->publish(std::move(nextMetadata), std::move(nextChapters));
+        // MF readers own COM and file resources on this worker. Retain
+        // normal session teardown when either track requires that fallback.
+        {
+            std::scoped_lock lock(session->nextMutex);
+            session->acceptsNext = !usingMfDecoder;
+        }
+        session->state_.store(audioStarted ? State::Playing : State::Paused, std::memory_order_release);
+        Session::completeTags(session, pathUtf8);
 
         for (;;) {
             if (abandoned()) return S_FALSE;
@@ -1011,33 +1169,38 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
             const DWORD wait =
                 WaitForMultipleObjects(3, waits, FALSE, audioStarted ? 20u : INFINITE);
             if (abandoned() || wait == WAIT_OBJECT_0) return S_FALSE;
-            if (wait == WAIT_TIMEOUT) {
-                updatePosition();
-                continue;
-            }
             if (wait == WAIT_OBJECT_0 + 1) {
+                {
+                    std::scoped_lock lock(session->nextMutex);
+                    if (session->flushPreview && !session->seeks_.pending()) {
+                        // A queue edit revoked already buffered audio. Reset
+                        // only in this narrow window and resume the old tail.
+                        session->seeks_.submit(session->positionMs_.load());
+                    }
+                }
                 hr = applySeek();
                 if (FAILED(hr)) return hr;
                 hr = applyPause();
                 if (FAILED(hr)) return hr;
-                updatePosition();
-                continue;
+            } else if (wait != WAIT_OBJECT_0 + 2 && wait != WAIT_TIMEOUT) {
+                return HRESULT_FROM_WIN32(GetLastError());
             }
-            if (wait != WAIT_OBJECT_0 + 2) return HRESULT_FROM_WIN32(GetLastError());
-
             UINT32 padding = 0;
             hr = audioClient->GetCurrentPadding(&padding);
             if (FAILED(hr)) return hr;
-            updatePosition();
+            updatePosition(padding);
+            if (wait != WAIT_OBJECT_0 + 2) continue;
             if (eof) {
-                if (padding == 0 && session->seeks_.closeIfIdle()) {
-                    session->positionMs_.store(info.duration_ms, std::memory_order_release);
-                    if (!abandoned()) {
-                        session->state_.store(State::Ended, std::memory_order_release);
+                std::scoped_lock lock(session->nextMutex);
+                if (session->flushPreview) continue;
+                if (!session->nextId) {
+                    if (padding == 0 && session->seeks_.closeIfIdle()) {
+                        session->positionMs_.store(info.duration_ms, std::memory_order_release);
+                        if (!abandoned()) session->state_.store(State::Ended, std::memory_order_release);
+                        return S_OK;
                     }
-                    return S_OK;
+                    continue;
                 }
-                continue;
             }
 
             const UINT32 available = bufferFrames - padding;
@@ -1053,6 +1216,16 @@ void WasapiPlayer::worker(std::shared_ptr<Session> session, std::string pathUtf8
     session->seeks_.close();
     if (audioStarted) audioClient->Stop();
     if (audioEvent) CloseHandle(audioEvent);
+    // A stopped session may outlive its worker. Retire the queued decoder
+    // here, outside the UI thread and without doing I/O under nextMutex.
+    WarmOpen unused;
+    {
+        std::scoped_lock lock(session->nextMutex);
+        session->acceptsNext = false;
+        unused = std::move(session->next);
+        session->nextId = 0;
+        session->previewFrames = 0;
+    }
     if (core) player_core_close(core);
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
 

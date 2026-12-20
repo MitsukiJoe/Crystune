@@ -18,7 +18,7 @@ case "${1:-}" in
   *) echo "Usage: bash scripts/package-macos.sh [--skip-build]" >&2; exit 2 ;;
 esac
 
-name="Crystune-0.1.0-macos-$arch"
+name="Crystune-0.2.0-macos-$arch"
 bundle="Crystune.app/Contents"
 binary="$bundle/MacOS/Crystune"
 source_dir="$root/build/macos/Release"

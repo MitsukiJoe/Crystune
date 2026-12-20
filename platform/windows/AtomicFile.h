@@ -46,11 +46,19 @@ public:
         return true;
     }
 
-    bool commit() {
+    // A portable update must validate the complete PE and use ReplaceFile
+    // with a rollback copy. Keep ownership of the sibling until it is moved.
+    const std::filesystem::path& temporary() const { return temporary_; }
+
+    bool seal() {
         if (file_ == INVALID_HANDLE_VALUE || !FlushFileBuffers(file_)) return false;
         const bool closed = CloseHandle(file_) != FALSE;
         file_ = INVALID_HANDLE_VALUE;
-        if (!closed || !MoveFileExW(temporary_.c_str(), destination_.c_str(),
+        return closed;
+    }
+
+    bool commit() {
+        if (!seal() || !MoveFileExW(temporary_.c_str(), destination_.c_str(),
                                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return false;
         }

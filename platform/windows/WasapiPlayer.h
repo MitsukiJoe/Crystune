@@ -89,6 +89,11 @@ public:
     WasapiPlayer& operator=(const WasapiPlayer&) = delete;
 
     bool start(std::string pathUtf8, WarmOpen* warm = nullptr);
+    // A nonzero token identifies one handoff. Until its first frame reaches
+    // the playhead, withdrawing it returns the entire original warm opening.
+    bool queueNext(uint64_t id, std::string path, WarmOpen& warm);
+    uint64_t withdrawNext(WarmOpen& warm);
+    uint64_t transitionId() const noexcept;
     void stop();
     void setPaused(bool paused);
     bool seek(uint64_t positionMs);
@@ -120,6 +125,5 @@ private:
                        WarmOpen warm) noexcept;
 
     std::atomic<std::shared_ptr<Session>> session_;
-    std::atomic<uint64_t> nextRevision_{1};
     std::atomic<float> volume_{1.0f};
 };

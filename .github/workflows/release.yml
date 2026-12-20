@@ -1,169 +1,87 @@
 name: Release
 
+# The maintainer's Windows machine sends the detached signature, never a key.
+# Pushing a commit or tag must not authorize publication.
 on:
-  push:
-    tags:
-      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing Git tag to publish (e.g. v0.1.0)"
-        required: true
+      commit:
+        description: "Reviewed main commit"
         type: string
-      prerelease:
-        description: "Mark as pre-release (auto for -suffix tags if unchecked)"
-        required: false
-        default: false
-        type: boolean
+        required: true
+      run_id:
+        description: "Successful Build and test run"
+        type: string
+        required: true
+      artifact_id:
+        description: "Windows artifact ID"
+        type: string
+        required: true
+      channel:
+        description: "Signed update channel"
+        type: choice
+        options: [stable, preview]
+        required: true
+      signature:
+        description: "Base64 of the 64-byte update signature"
+        type: string
+        required: true
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: publish-windows
+  cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
-      prerelease: ${{ steps.meta.outputs.prerelease }}
-    steps:
-      - name: Resolve release tag and version
-        id: meta
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          FORCE_PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            TAG_NAME="$INPUT_TAG"
-          else
-            TAG_NAME="$REF_NAME"
-          fi
-          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
-          if [[ ! "$TAG_NAME" =~ $pattern ]]; then
-            echo "::error::Invalid release tag '$TAG_NAME'. Expected vX.Y.Z or vX.Y.Z-suffix."
-            exit 1
-          fi
-          VERSION="${TAG_NAME#v}"
-          IS_PRERELEASE="false"
-          if [[ "$FORCE_PRERELEASE" == "true" || "$VERSION" == *-* ]]; then
-            IS_PRERELEASE="true"
-          fi
-          {
-            echo "tag=$TAG_NAME"
-            echo "version=$VERSION"
-            echo "prerelease=$IS_PRERELEASE"
-          } >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ steps.meta.outputs.tag }}
-      - name: Reject tracked files covered by repository ignore rules
-        run: |
-          tracked="$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)"
-          if [[ -n "$tracked" ]]; then
-            echo "::error::The index includes ignored files. Run git ls-files -ci --exclude-per-directory=.gitignore locally."
-            exit 1
-          fi
-
-  windows:
-    needs: prepare
-    runs-on: windows-2022
-    env:
-      CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}\cmake\msvc-static-runtime.cmake
-      RUSTFLAGS: -C target-feature=+crt-static
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Lint decoder core
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}\crystune-cargo
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Verify third-party notice tests
-        run: python -B scripts/test_third_party.py -v
-      - name: Build, test, and package Windows release
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: ./scripts/package-windows.ps1 -Version $env:RELEASE_VERSION
-      - name: Verify the Windows source supplement before upload
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          $sources = Join-Path "dist" "Crystune-$($env:RELEASE_VERSION)-windows-x64/docs/third-party-sources.zip"
-          python -m zipfile -t $sources
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check offline documentation in the Windows ZIP
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          $zip = Join-Path "dist" "Crystune-$($env:RELEASE_VERSION)-windows-x64.zip"
-          python -B scripts/check-package-docs.py $zip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v7
-        with:
-          name: crystune-release-windows-x64
-          if-no-files-found: error
-          path: |
-            dist/Crystune-*-windows-x64.zip
-            dist/Crystune-*-windows-x64.zip.sha256
-
   publish:
-    needs: [prepare, windows]
+    if: github.repository == 'MitsukiJoe/Crystune' && github.ref == 'refs/heads/main' && github.sha == inputs.commit
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
-        with:
-          name: crystune-release-windows-x64
-          path: release-assets
-      - name: Verify assets and publish GitHub Release
+          persist-credentials: false
+      - name: Retrieve the exact build and verify the detached signature
+        id: verified
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ needs.prepare.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          REPO_NAME: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ inputs.commit }}
+          BUILD_RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          UPDATE_SIGNATURE: ${{ inputs.signature }}
+          CHANNEL: ${{ inputs.channel }}
+        run: python3 -B scripts/publish_windows.py --verify-dispatch
+      - name: Publish the verified assets at the reviewed commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.verified.outputs.version }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
-          ZIP_NAME="Crystune-${RELEASE_VERSION}-windows-x64.zip"
-          SHA_NAME="${ZIP_NAME}.sha256"
-          ZIP_PATH="release-assets/${ZIP_NAME}"
-          SHA_PATH="release-assets/${SHA_NAME}"
-          [[ -f "$ZIP_PATH" && -f "$SHA_PATH" ]]
-          (cd release-assets && sha256sum -c "$SHA_NAME")
-          PREV_TAG="$(git tag -l --sort=-version:refname 'v*' | awk -v cur="$TAG_NAME" 'found && prev == "" { prev = $0 } $0 == cur { found = 1 } END { print prev }')"
-          render_args=(
-            --tag "$TAG_NAME"
-            --version "$RELEASE_VERSION"
-            --repo "$REPO_NAME"
-            --sha256-file "$SHA_PATH"
-            --output release-body.md
-          )
-          if [[ -n "$PREV_TAG" ]]; then
-            render_args+=(--previous-tag "$PREV_TAG")
+          tag="v$VERSION"
+          zip="release-assets/Crystune-$VERSION-windows-x64.zip"
+          previous="$(git tag --merged HEAD --list 'v*' --sort=-version:refname | sed -n '1p')"
+          python3 -B scripts/render-release-body.py --tag "$tag" --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" --previous-tag "$previous" \
+            --sha256-file "$zip.sha256" --output release-body.md
+          args=("$tag" "$zip" "$zip.sha256" "$zip.sig" --repo "$GITHUB_REPOSITORY"
+                --target "$GITHUB_SHA" --title "Crystune $tag" --notes-file release-body.md)
+          if [[ "$CHANNEL" == preview ]]; then args+=(--prerelease); fi
+
+          # Recheck mutable refs immediately before creating a new release.
+          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main changed"; exit 1; }
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            echo "::error::Existing tags cannot be reused"
+            exit 1
           fi
-          python3 -B scripts/render-release-body.py "${render_args[@]}"
-          if gh release view "$TAG_NAME" --repo "$REPO_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$ZIP_PATH" "$SHA_PATH" --repo "$REPO_NAME" --clobber
-            gh release edit "$TAG_NAME" --repo "$REPO_NAME" --title "Crystune $TAG_NAME" --notes-file release-body.md "--prerelease=$IS_PRERELEASE"
-          else
-            create_args=("$TAG_NAME" "$ZIP_PATH" "$SHA_PATH" --repo "$REPO_NAME" --title "Crystune $TAG_NAME" --notes-file release-body.md)
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              create_args+=(--prerelease)
-            fi
-            gh release create "${create_args[@]}"
-          fi
+          gh release create "${args[@]}"

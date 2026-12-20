@@ -30,6 +30,14 @@ __pycache__/
 *.pdb
 *.so
 
+# Keep local signing keys and PKCS archives out of the source tree.
+*.p8
+*.p12
+*.pfx
+*.key
+*.pem
+*.zip.sig
+
 AGENTS.md
 AGENTS.local.md
 CLAUDE.md

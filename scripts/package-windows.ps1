@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.2.0",
     [switch]$SkipBuild
 )
 
@@ -26,12 +26,12 @@ function Resolve-ChildPath {
     return $resolvedPath
 }
 
-if (-not $Version -or $Version.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
     throw "Invalid package version: $Version"
 }
 
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot "build-windows.ps1")
+    & (Join-Path $PSScriptRoot "build-windows.ps1") -Version $Version
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
 }
 
@@ -40,6 +40,9 @@ if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
     throw "Missing release executable: $executable"
 }
 
+if ([Diagnostics.FileVersionInfo]::GetVersionInfo($executable).ProductVersion -cne $Version) {
+    throw "Executable version does not match package version $Version. Rebuild without -SkipBuild."
+}
 $executableBytes = [IO.File]::ReadAllBytes($executable)
 $executableStrings = @(
     [Text.Encoding]::UTF8.GetString($executableBytes),

@@ -12,7 +12,9 @@ jobs:
   decoder-matrix:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Check workflow expressions and runner labels
         uses: docker://rhysd/actionlint:1.7.12
       - name: Reject tracked files covered by repository ignore rules
@@ -22,11 +24,18 @@ jobs:
             echo "::error::The index includes ignored files. Run git ls-files -ci --exclude-per-directory=.gitignore locally."
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Verify third-party notices and source packaging
         run: |
           python3 -B scripts/third_party.py
           python3 -B scripts/test_third_party.py -v
+      - name: Test the offline release checks
+        run: python3 -B scripts/test_publish_windows.py -v
+      - name: Test detached update signatures without publishing credentials
+        shell: pwsh
+        run: ./scripts/test-update-signing.ps1
       - name: Install reference encoder
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Test decoder, format matrix, tags, and artwork
@@ -42,9 +51,12 @@ jobs:
       CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}\cmake\msvc-static-runtime.cmake
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -64,7 +76,7 @@ jobs:
       - name: Check offline documentation in the Windows ZIP
         shell: pwsh
         run: python -B scripts/check-package-docs.py (Get-Item -Path 'dist/Crystune-*-windows-x64.zip').FullName
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crystune-windows-x64
           if-no-files-found: error
@@ -76,8 +88,12 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Build, test, and verify the macOS archive
         run: bash scripts/package-macos.sh
       - name: Verify the macOS source supplement before upload
@@ -85,7 +101,7 @@ jobs:
       - name: Check offline documentation in the macOS ZIP
         run: python3 -B scripts/check-package-docs.py dist/Crystune-*-macos-arm64.zip
       # Preserve file modes by uploading the verified ZIP and checksum.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crystune-macos-arm64
           if-no-files-found: error

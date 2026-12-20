@@ -6,7 +6,9 @@ resolver = "2"
 symphonia-format-mkv = { path = "core/third_party/symphonia-format-mkv" }
 
 [profile.release]
-opt-level = "z"
+# Keep loop vectorization enabled in the decoder hot paths. Do not require
+# the build machine's instruction set on portable release binaries.
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"

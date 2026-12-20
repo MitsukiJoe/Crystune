@@ -1,3 +1,5 @@
+param([string]$Version = "0.2.0")
+
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -70,6 +72,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
     cargo build --workspace --release --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    # Exercise the optimized native decoders too. MSVC intrinsics and the
+    # bundled C sources can behave differently in the release profile.
+    cargo test --workspace --release --locked --lib
+    if ($LASTEXITCODE -ne 0) { throw "Release decoder tests failed" }
     [IO.File]::WriteAllText($nativeToolchainStamp, $nativeToolchainHash, [Text.UTF8Encoding]::new($false))
     New-Item -ItemType Directory -Force -Path $windowsBuild | Out-Null
     if (-not (Test-Path -LiteralPath $coreLibrary -PathType Leaf) -or
@@ -78,7 +84,7 @@ try {
         Copy-Item -LiteralPath $builtCoreLibrary -Destination $coreLibrary -Force
         (Get-Item -LiteralPath $coreLibrary).LastWriteTimeUtc = [DateTime]::UtcNow
     }
-    cmake -S $windowsSource -B $windowsBuild -A x64 "-DCRYSTUNE_CORE_LIB=$coreLibrary"
+    cmake -S $windowsSource -B $windowsBuild -A x64 "-DCRYSTUNE_CORE_LIB=$coreLibrary" "-DCRYSTUNE_VERSION=$Version"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
     cmake --build $windowsBuild --config Release
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
