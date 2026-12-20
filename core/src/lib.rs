@@ -2178,12 +2178,14 @@ mod tests {
             .output()
             .unwrap();
         assert!(reference.status.success());
-        // Some reference decoders leave the last partial packet padded.
-        let expected: Vec<_> = reference
-            .stdout
-            .chunks_exact(4)
+        // A padded final packet is fine, but every f32le sample must be complete.
+        let (samples, remainder) = reference.stdout.as_chunks::<4>();
+        assert!(remainder.is_empty(), "truncated FFmpeg reference sample");
+        let expected: Vec<_> = samples
+            .iter()
             .take(88_200)
-            .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+            .copied()
+            .map(f32::from_le_bytes)
             .collect();
         assert_eq!(expected.len(), 88_200);
         let mut h = open_path(mp4.to_str().unwrap()).unwrap();
